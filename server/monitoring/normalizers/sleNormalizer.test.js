@@ -210,3 +210,36 @@ describe('normalizeSleSamples', () => {
     expect(byName(samples, 'coverage').numericValue).toBe(66.7);
   });
 });
+
+describe('Gateway station rows (same rules as sleCalculationEngine)', () => {
+  it('scores the live PEEPS client healthy despite 200x rate asymmetry', () => {
+    const stations = [
+      {
+        macAddress: 'E8:BF:B8:73:A1:E0',
+        rss: -32,
+        ipAddress: '192.168.100.220',
+        accessPointSerialNumber: 'WM012243W-30032',
+        transmittedRate: 1_200_950_000,
+        receivedRate: 6_000_000,
+      },
+    ];
+    const { samples } = normalizeSleSamples(stations, [{ serialNumber: 'WM012243W-30032', status: 'InService' }], BASE);
+    const value = (n) => samples.find((s) => s.metricName === n).numericValue;
+    expect(value('coverage')).toBe(100);
+    expect(value('successful_connects')).toBe(100);
+    expect(value('time_to_connect')).toBe(100);
+    expect(value('roaming')).toBe(100);
+    expect(value('ap_health')).toBe(100);
+  });
+
+  it('excludes placeholder RSSI and counts a missing IP as a failed connect', () => {
+    const stations = [
+      { macAddress: '01', rss: 65535, ipAddress: '10.0.0.1' },
+      { macAddress: '02', rss: -50, ipAddress: '' },
+    ];
+    const { samples } = normalizeSleSamples(stations, [], BASE);
+    const cov = samples.find((s) => s.metricName === 'coverage');
+    expect(cov.denominator).toBe(1);
+    expect(samples.find((s) => s.metricName === 'successful_connects').numericValue).toBe(50);
+  });
+});

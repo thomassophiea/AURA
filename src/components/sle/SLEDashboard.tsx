@@ -643,11 +643,18 @@ export function SLEDashboard({ onClientClick }: SLEDashboardProps = {}) {
               key={sle.id}
               onClick={() => handleSLEClick(sle.id)}
               className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-muted/20 border border-border/30 hover:border-primary/50 hover:bg-muted/40 cursor-pointer transition-all group"
-              title={`Click to adjust ${sle.name} threshold`}
+              title={`${sle.description}${
+                sle.basis === 'inferred' ? ' (inferred — a proxy, not a direct measurement)' : ''
+              }. Click to adjust the threshold.`}
             >
               <span className="text-xs text-muted-foreground group-hover:text-foreground transition-colors">
                 {sle.name}
               </span>
+              {sle.basis === 'inferred' && (
+                <span className="text-[10px] uppercase tracking-wide text-muted-foreground border border-border/50 rounded px-1">
+                  inferred
+                </span>
+              )}
               <span
                 className="text-xs font-bold"
                 style={{

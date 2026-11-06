@@ -33,6 +33,27 @@ function pct(count: number, total: number): number {
   return total > 0 ? parseFloat(((count / total) * 100).toFixed(1)) : 0;
 }
 
+/**
+ * RSSI in dBm, or null when the Gateway sent a placeholder rather than a
+ * reading (0, 65535, -10000 …). A placeholder must neither fail nor pass a
+ * signal rule — it is excluded from the denominator.
+ */
+export function validRssi(s: any): number | null {
+  const v = s.rssi ?? s.rss;
+  return typeof v === 'number' && v < 0 && v >= -120 ? v : null;
+}
+
+/** The AP a station is on. The Gateway's station row calls it accessPointSerialNumber. */
+export function stationApSerial(s: any): string {
+  return s.accessPointSerialNumber || s.apSerialNumber || s.apSerial || '';
+}
+
+/** A station row with no usable IPv4 address — the DHCP-incomplete signal. */
+export function hasNoIp(s: any): boolean {
+  const ip = s.ipAddress ?? s.ip ?? s.clientIp;
+  return !ip || ip === '0.0.0.0' || ip === 'N/A';
+}
+
 function buildTimeSeries(
   dataPoints: SLEDataPoint[],
   metricKey: string,
@@ -58,56 +79,50 @@ function buildTimeSeries(
 // ─── Coverage SLE ────────────────────────────────────────
 
 export function computeCoverage(stations: any[], historicalData: SLEDataPoint[]): SLEMetric {
-  const wireless = stations.filter((s) => !s.isWired);
-  const total = wireless.length;
+  // Only clients with a real RSSI reading are scorable.
+  const scorable = stations.filter((s) => !s.isWired && validRssi(s) !== null);
+  const total = scorable.length;
   const threshold = activeThresholds.coverage.rssiMin;
 
-  // Weak Signal: RSSI below threshold
-  const weakSignal = wireless.filter((s) => {
-    const rssi = s.rssi ?? s.rss ?? 0;
-    return rssi !== 0 && rssi < threshold;
-  });
-
-  // Asymmetry Uplink: txRate much lower than rxRate
-  const asymmetryUp = wireless.filter((s) => {
-    const tx = s.txRate || s.transmittedRate || 0;
-    const rx = s.rxRate || s.receivedRate || 0;
+  // Coverage fails on signal alone. Negotiated tx/rx rates are routinely 100x
+  // apart on a healthy idle client (1201 Mbps down / 6 Mbps up at -32 dBm on
+  // Secondary Site PEEPS, 2026-11-06), so rate asymmetry is NOT a coverage
+  // failure — it is only reported as a classifier among weak-signal clients.
+  const weakSignal = scorable.filter((s) => (validRssi(s) as number) < threshold);
+  const ratio = (s: any) => {
+    const tx = s.transmittedRate || s.txRate || 0;
+    const rx = s.receivedRate || s.rxRate || 0;
+    return { tx, rx };
+  };
+  const asymmetryUp = weakSignal.filter((s) => {
+    const { tx, rx } = ratio(s);
     return tx > 0 && rx > 0 && rx / tx > 3;
   });
-
-  // Asymmetry Downlink: rxRate much lower than txRate
-  const asymmetryDown = wireless.filter((s) => {
-    const tx = s.txRate || s.transmittedRate || 0;
-    const rx = s.rxRate || s.receivedRate || 0;
+  const asymmetryDown = weakSignal.filter((s) => {
+    const { tx, rx } = ratio(s);
     return tx > 0 && rx > 0 && tx / rx > 3;
   });
 
-  const failedCount = new Set([
-    ...weakSignal.map((s) => s.macAddress),
-    ...asymmetryUp.map((s) => s.macAddress),
-    ...asymmetryDown.map((s) => s.macAddress),
-  ]).size;
-
+  const failedCount = weakSignal.length;
   const successRate = total > 0 ? pct(total - failedCount, total) : 100;
-  const failPct = 100 - successRate;
 
   const classifiers: SLEClassifier[] = [
     {
       id: 'weak_signal',
       name: 'Weak Signal',
-      impactPercent: failPct > 0 ? pct(weakSignal.length, failedCount) : 0,
+      impactPercent: failedCount > 0 ? 100 : 0,
       affectedClients: weakSignal.length,
     },
     {
       id: 'asymmetry_uplink',
       name: 'Asymmetry Uplink',
-      impactPercent: failPct > 0 ? pct(asymmetryUp.length, failedCount) : 0,
+      impactPercent: failedCount > 0 ? pct(asymmetryUp.length, failedCount) : 0,
       affectedClients: asymmetryUp.length,
     },
     {
       id: 'asymmetry_downlink',
       name: 'Asymmetry Downlink',
-      impactPercent: failPct > 0 ? pct(asymmetryDown.length, failedCount) : 0,
+      impactPercent: failedCount > 0 ? pct(asymmetryDown.length, failedCount) : 0,
       affectedClients: asymmetryDown.length,
     },
   ];
@@ -116,6 +131,7 @@ export function computeCoverage(stations: any[], historicalData: SLEDataPoint[])
     id: 'coverage',
     name: 'Coverage',
     scope: 'wireless',
+    basis: 'measured',
     successRate,
     status: getSLEStatus(successRate),
     unit: 'percent',
@@ -125,7 +141,7 @@ export function computeCoverage(stations: any[], historicalData: SLEDataPoint[])
     // sleDataCollection.ts) — inverting it here charted ~13% for a healthy 86%.
     timeSeries: buildTimeSeries(historicalData, 'coverage'),
     classifiers,
-    description: 'Percentage of client-minutes with adequate signal strength',
+    description: `Share of clients whose current RSSI is at or above ${threshold} dBm`,
   };
 }
 
@@ -156,11 +172,11 @@ export function computeThroughput(stations: any[], historicalData: SLEDataPoint[
   // Classifier: capacity (AP overloaded)
   const apClientCounts = new Map<string, number>();
   wireless.forEach((s) => {
-    const ap = s.apSerialNumber || s.apSerial || '';
-    apClientCounts.set(ap, (apClientCounts.get(ap) || 0) + 1);
+    const ap = stationApSerial(s);
+    if (ap) apClientCounts.set(ap, (apClientCounts.get(ap) || 0) + 1);
   });
   const capacityIssue = belowThreshold.filter((s) => {
-    const ap = s.apSerialNumber || s.apSerial || '';
+    const ap = stationApSerial(s);
     return (apClientCounts.get(ap) || 0) > 30;
   });
 
@@ -171,6 +187,7 @@ export function computeThroughput(stations: any[], historicalData: SLEDataPoint[
     id: 'throughput',
     name: 'Throughput',
     scope: 'wireless',
+    basis: 'inferred',
     successRate,
     status: getSLEStatus(successRate),
     unit: 'percent',
@@ -229,7 +246,8 @@ export function computeThroughput(stations: any[], historicalData: SLEDataPoint[
         ],
       },
     ],
-    description: 'Percentage of clients meeting minimum throughput expectations',
+    description:
+      'Share of active clients whose negotiated tx+rx rate is at least 1 Mbps (PHY rate, not measured throughput)',
   };
 }
 
@@ -289,6 +307,7 @@ export function computeAPHealth(aps: any[], historicalData: SLEDataPoint[]): SLE
     id: 'ap_health',
     name: 'AP Health',
     scope: 'wireless',
+    basis: 'measured',
     successRate,
     status: getSLEStatus(successRate),
     unit: 'percent',
@@ -332,7 +351,7 @@ export function computeCapacity(
   // Count clients per AP
   const apClientCounts = new Map<string, number>();
   wireless.forEach((s) => {
-    const ap = s.apSerialNumber || s.apSerial || '';
+    const ap = stationApSerial(s);
     if (ap) apClientCounts.set(ap, (apClientCounts.get(ap) || 0) + 1);
   });
 
@@ -353,6 +372,7 @@ export function computeCapacity(
     id: 'capacity',
     name: 'Capacity',
     scope: 'wireless',
+    basis: 'measured',
     successRate,
     status: getSLEStatus(successRate),
     unit: 'percent',
@@ -380,7 +400,7 @@ export function computeCapacity(
         affectedClients: overloaded.reduce((sum, [, c]) => sum + c, 0),
       },
     ],
-    description: 'Percentage of APs operating within capacity limits',
+    description: 'Share of APs carrying 25 or fewer wireless clients',
   };
 }
 
@@ -392,21 +412,20 @@ export function computeSuccessfulConnects(
 ): SLEMetric {
   const total = stations.length;
 
-  // Authenticated vs not
-  const authenticated = stations.filter((s) => s.authenticated !== false);
+  // The Gateway's station row carries no `authenticated` field, so an explicit
+  // `false` is honoured when a source supplies one, and the observable failure
+  // on a Gateway is a client that associated but never got an address.
   const authFailed = stations.filter((s) => s.authenticated === false);
+  const noIp = stations.filter((s) => s.authenticated !== false && !s.isWired && hasNoIp(s));
+  const failCount = authFailed.length + noIp.length;
 
-  // Classify by likely failure mode
-  const noIp = stations.filter((s) => !s.ipAddress && s.authenticated !== false);
-  const connected = authenticated.length;
-  const failCount = total - connected;
-
-  const successRate = total > 0 ? pct(connected, total) : 100;
+  const successRate = total > 0 ? pct(total - failCount, total) : 100;
 
   return {
     id: 'successful_connects',
     name: 'Successful Connects',
     scope: 'wireless',
+    basis: 'measured',
     successRate,
     status: getSLEStatus(successRate),
     unit: 'percent',
@@ -420,55 +439,36 @@ export function computeSuccessfulConnects(
         impactPercent: failCount > 0 ? pct(authFailed.length, failCount) : 0,
         affectedClients: authFailed.length,
       },
-      { id: 'association', name: 'Association', impactPercent: 0, affectedClients: 0 },
       {
         id: 'dhcp',
         name: 'DHCP',
         impactPercent: failCount > 0 ? pct(noIp.length, failCount) : 0,
         affectedClients: noIp.length,
         subClassifiers: [
-          { id: 'nack', name: 'Nack', impactPercent: 0, affectedClients: 0 },
-          {
-            id: 'renew_unresponsive',
-            name: 'Renew Unresponsive',
-            impactPercent: 0,
-            affectedClients: 0,
-          },
-          {
-            id: 'discover_unresponsive',
-            name: 'Discover Unresponsive',
-            impactPercent: 0,
-            affectedClients: 0,
-          },
           {
             id: 'incomplete',
-            name: 'Incomplete',
+            name: 'No IP Address',
             impactPercent: failCount > 0 ? pct(noIp.length, failCount) : 0,
             affectedClients: noIp.length,
           },
         ],
       },
-      { id: 'dns', name: 'DNS', impactPercent: 0, affectedClients: 0 },
-      { id: 'arp', name: 'ARP', impactPercent: 0, affectedClients: 0 },
     ],
-    description: 'Percentage of connection attempts that succeed',
+    description:
+      'Share of currently associated clients that are authenticated and hold an IP address (failed attempts that never associated are not visible)',
   };
 }
 
 // ─── Time to Connect SLE ─────────────────────────────────
 
 export function computeTimeToConnect(stations: any[], historicalData: SLEDataPoint[]): SLEMetric {
-  const wireless = stations.filter((s) => !s.isWired);
-  const total = wireless.length;
-  const _maxSeconds = activeThresholds.timeToConnect.maxSeconds;
-
-  // Estimate connection time from signal quality
-  const slowConnects = wireless.filter((s) => {
-    const rssi = s.rssi ?? s.rss ?? -50;
-    // Weak signal typically means longer connection
-    return rssi < -75;
-  });
-
+  // The Gateway exposes no connect duration (client events are a disabled
+  // feature on the lab Gateway), so this is an INFERRED metric: a client below
+  // -75 dBm is likely to have connected slowly. Only the real count is shown —
+  // no invented split between association / auth / DHCP.
+  const scorable = stations.filter((s) => !s.isWired && validRssi(s) !== null);
+  const total = scorable.length;
+  const slowConnects = scorable.filter((s) => (validRssi(s) as number) < -75);
   const successRate = total > 0 ? pct(total - slowConnects.length, total) : 100;
   const failCount = slowConnects.length;
 
@@ -476,68 +476,38 @@ export function computeTimeToConnect(stations: any[], historicalData: SLEDataPoi
     id: 'time_to_connect',
     name: 'Time to Connect',
     scope: 'wireless',
+    basis: 'inferred',
     successRate,
     status: getSLEStatus(successRate),
-    unit: 'seconds',
+    unit: 'percent',
     totalUserMinutes: total,
     affectedUserMinutes: failCount,
     timeSeries: buildTimeSeries(historicalData, 'time_to_connect'),
     classifiers: [
       {
-        id: 'association',
-        name: 'Association',
-        impactPercent: failCount > 0 ? 20 : 0,
-        affectedClients: Math.round(failCount * 0.2),
-      },
-      {
-        id: 'authorization',
-        name: 'Authorization',
-        impactPercent: failCount > 0 ? 30 : 0,
-        affectedClients: Math.round(failCount * 0.3),
-      },
-      {
-        id: 'dhcp',
-        name: 'DHCP',
-        impactPercent: failCount > 0 ? 35 : 0,
-        affectedClients: Math.round(failCount * 0.35),
-        subClassifiers: [
-          {
-            id: 'unresponsive',
-            name: 'Unresponsive',
-            impactPercent: failCount > 0 ? 20 : 0,
-            affectedClients: Math.round(failCount * 0.2),
-          },
-          { id: 'nack', name: 'Nack', impactPercent: 0, affectedClients: 0 },
-          {
-            id: 'stuck',
-            name: 'Stuck',
-            impactPercent: failCount > 0 ? 15 : 0,
-            affectedClients: Math.round(failCount * 0.15),
-          },
-        ],
-      },
-      {
-        id: 'internet_services',
-        name: 'Internet Services',
-        impactPercent: failCount > 0 ? 15 : 0,
-        affectedClients: Math.round(failCount * 0.15),
+        id: 'weak_signal_at_connect',
+        name: 'Weak Signal (inferred slow connect)',
+        impactPercent: failCount > 0 ? 100 : 0,
+        affectedClients: failCount,
       },
     ],
-    description: 'Percentage of clients connecting within acceptable time thresholds',
+    description:
+      'Inferred: share of clients at or above -75 dBm. The Gateway does not report connect duration',
   };
 }
 
 // ─── Roaming SLE ─────────────────────────────────────────
 
 export function computeRoaming(stations: any[], historicalData: SLEDataPoint[]): SLEMetric {
-  const wireless = stations.filter((s) => !s.isWired);
-  const total = wireless.length;
-
-  // Sticky clients: connected with poor signal but not roaming
-  const stickyClients = wireless.filter((s) => {
-    const rssi = s.rssi ?? s.rss ?? -50;
-    return rssi < -75 && (s.uptime || 0) > 300; // Poor signal for > 5 min
-  });
+  // Sticky client: held on an AP at poor signal. When the source reports a
+  // session uptime the client must also have stayed > 5 min; the Gateway's
+  // station row has no uptime, so there the rule is signal alone. No roam
+  // events are available, so this is INFERRED and carries no invented split.
+  const scorable = stations.filter((s) => !s.isWired && validRssi(s) !== null);
+  const total = scorable.length;
+  const stickyClients = scorable.filter(
+    (s) => (validRssi(s) as number) < -75 && (s.uptime == null || s.uptime > 300)
+  );
 
   const failCount = stickyClients.length;
   const successRate = total > 0 ? pct(total - failCount, total) : 100;
@@ -546,6 +516,7 @@ export function computeRoaming(stations: any[], historicalData: SLEDataPoint[]):
     id: 'roaming',
     name: 'Roaming',
     scope: 'wireless',
+    basis: 'inferred',
     successRate,
     status: getSLEStatus(successRate),
     unit: 'percent',
@@ -556,51 +527,20 @@ export function computeRoaming(stations: any[], historicalData: SLEDataPoint[]):
       {
         id: 'signal_quality',
         name: 'Signal Quality',
-        impactPercent: failCount > 0 ? 60 : 0,
-        affectedClients: Math.round(failCount * 0.6),
+        impactPercent: failCount > 0 ? 100 : 0,
+        affectedClients: failCount,
         subClassifiers: [
           {
             id: 'sticky_client',
             name: 'Sticky Client',
-            impactPercent: failCount > 0 ? pct(stickyClients.length, failCount) : 0,
-            affectedClients: stickyClients.length,
-          },
-          { id: 'interband_roam', name: 'Interband Roam', impactPercent: 0, affectedClients: 0 },
-          { id: 'suboptimal_roam', name: 'Suboptimal Roam', impactPercent: 0, affectedClients: 0 },
-        ],
-      },
-      {
-        id: 'latency',
-        name: 'Latency',
-        impactPercent: failCount > 0 ? 25 : 0,
-        affectedClients: Math.round(failCount * 0.25),
-        subClassifiers: [
-          { id: 'slow_11r_roam', name: 'Slow 11r Roam', impactPercent: 0, affectedClients: 0 },
-          {
-            id: 'slow_standard_roam',
-            name: 'Slow Standard Roam',
-            impactPercent: 0,
-            affectedClients: 0,
-          },
-          { id: 'slow_okc_roam', name: 'Slow OKC Roam', impactPercent: 0, affectedClients: 0 },
-        ],
-      },
-      {
-        id: 'stability',
-        name: 'Stability',
-        impactPercent: failCount > 0 ? 15 : 0,
-        affectedClients: Math.round(failCount * 0.15),
-        subClassifiers: [
-          {
-            id: 'failed_fast_roam',
-            name: 'Failed To Fast Roam',
-            impactPercent: 0,
-            affectedClients: 0,
+            impactPercent: failCount > 0 ? 100 : 0,
+            affectedClients: failCount,
           },
         ],
       },
     ],
-    description: 'Percentage of successful and timely AP transitions',
+    description:
+      'Inferred: share of clients not held below -75 dBm (sticky). No roam events are available',
   };
 }
 

@@ -8,19 +8,30 @@
  */
 
 import { fetchXcc } from '../../validationEngine/xccClient.js';
+import { resolveSiteScope, describeScope } from './siteScope.js';
 
 function toArray(val) {
   return Array.isArray(val?.data) ? val.data : Array.isArray(val) ? val : [];
 }
 
 export async function runFirmwareConsistencyCheck(opts) {
-  const aps = toArray(await fetchXcc('/v1/aps', opts));
+  const [allAps, scope] = await Promise.all([
+    fetchXcc('/v1/aps', opts).then(toArray),
+    resolveSiteScope(opts),
+  ]);
+  const inScope = scope
+    ? allAps.filter((ap) => scope.apSerials.has(ap.serialNumber ?? ap.apSerialNum))
+    : allAps;
+  // An offline AP reports an empty softwareVersion. That is "unknown", not a
+  // second version — counting it raised "majority on ''" warnings (2026-11-06).
+  const unknownVersion = inScope.filter((ap) => !String(ap.softwareVersion ?? '').trim());
+  const aps = inScope.filter((ap) => String(ap.softwareVersion ?? '').trim());
 
   // hardwareType -> version -> [apName]
   const byType = new Map();
   for (const ap of aps) {
     const type = ap.hardwareType ?? ap.platformName ?? 'Unknown';
-    const version = ap.softwareVersion ?? 'unknown';
+    const version = String(ap.softwareVersion).trim();
     const name = ap.apName ?? ap.hostname ?? ap.serialNumber ?? 'unknown AP';
     if (!byType.has(type)) byType.set(type, new Map());
     const versions = byType.get(type);
@@ -64,12 +75,14 @@ export async function runFirmwareConsistencyCheck(opts) {
 
   const mixedTypes = alerts.length;
   const evidence = {
+    scope: describeScope(scope),
+    unknownVersionAps: unknownVersion.length,
     distribution,
     summary:
       aps.length === 0
-        ? 'No APs found to compare.'
+        ? `No APs with a reported firmware version in scope (${describeScope(scope)}).`
         : mixedTypes === 0
-          ? `${aps.length} AP(s) across ${byType.size} hardware type(s) — every type on a single firmware version.`
+          ? `${aps.length} AP(s) across ${byType.size} hardware type(s) — every type on a single firmware version (${describeScope(scope)}${unknownVersion.length ? `; ${unknownVersion.length} offline AP(s) report no version and were skipped` : ''}).`
           : `${mixedTypes} hardware type(s) running mixed firmware across ${aps.length} AP(s).`,
   };
 

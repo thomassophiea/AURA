@@ -8,9 +8,8 @@
  */
 
 import { fetchXcc } from '../../validationEngine/xccClient.js';
-import { probeHost, isLoopback } from './netProbe.js';
-
-const DNS_PORT = 53;
+import { isLoopback, dnsProbe, probeVantage, unreachableVerdict } from './netProbe.js';
+import { resolveSiteScope, scopeServices, describeScope } from './siteScope.js';
 
 function toArray(val) {
   return Array.isArray(val?.data) ? val.data : Array.isArray(val) ? val : [];
@@ -30,7 +29,17 @@ export function parseDnsServers(raw) {
 }
 
 export async function runDnsReachabilityCheck(opts) {
-  const topologies = toArray(await fetchXcc('/v1/topologies', opts));
+  const [allTopologies, services, scope] = await Promise.all([
+    fetchXcc('/v1/topologies', opts).then(toArray),
+    fetchXcc('/v1/services', opts).catch(() => []),
+    resolveSiteScope(opts),
+  ]);
+  scopeServices(services, scope);
+  // Site selected: only the VLANs its WLANs and profiles actually use.
+  const topologies = scope
+    ? allTopologies.filter((t) => scope.topologyIds.has(String(t.id)))
+    : allTopologies;
+  const vantage = probeVantage();
 
   // server -> networks that advertise it
   const servers = new Map();
@@ -51,24 +60,44 @@ export async function runDnsReachabilityCheck(opts) {
 
   await Promise.all(
     [...servers.entries()].map(async ([host, networks]) => {
-      const { reachable } = await probeHost(host, DNS_PORT);
-      results.push({ server: host, usedBy: networks.join(', '), reachable });
-      if (!reachable) {
+      // A real DNS query over UDP 53: any answer, even REFUSED, means a
+      // resolver is listening.
+      const { outcome } = await dnsProbe(host);
+      let result = 'reachable';
+      let severity = null;
+      let detail = 'Answered a DNS query';
+      if (outcome === 'refused') {
+        result = 'not listening';
+        severity = 'critical';
+        detail = 'Host answered that nothing is listening on UDP 53';
+      } else if (outcome !== 'reply') {
+        const verdict = unreachableVerdict(host, vantage);
+        result = verdict.verifiable ? 'no answer' : 'unverified';
+        severity = verdict.severity;
+        detail = verdict.reason ?? 'No answer to a DNS query within 3 s';
+      }
+      results.push({ server: host, usedBy: networks.join(', '), result, detail });
+      if (severity) {
         alerts.push({
           id: `dns_reachability:${host}`,
-          severity: 'critical',
+          severity,
           checkName: 'dns_reachability',
-          message: `DNS server ${host} unreachable — advertised to clients on ${networks.join(', ')}`,
+          message: `DNS server ${host} ${result} — advertised to clients on ${networks.join(', ')}. ${detail}`,
           target: host,
-          context: { host, networks },
+          context: { host, networks, result, probedFrom: vantage },
         });
       }
     })
   );
 
-  const reachableCount = results.filter((r) => r.reachable).length;
+  const reachableCount = results.filter((r) => r.result === 'reachable').length;
   const evidence = {
-    reachabilityResults: results.sort((a, b) => Number(a.reachable) - Number(b.reachable)),
+    scope: describeScope(scope),
+    probedFrom: vantage === 'cloud' ? 'AURA (cloud-hosted)' : 'AURA (on the LAN)',
+    method: 'DNS query for the root NS set over UDP 53',
+    reachabilityResults: results.sort(
+      (a, b) => Number(a.result === 'reachable') - Number(b.result === 'reachable')
+    ),
     summary:
       servers.size === 0
         ? `${topologies.length} network(s) scanned — no local DHCP scopes advertise DNS servers, nothing to verify.`

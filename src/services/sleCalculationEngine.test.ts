@@ -37,24 +37,36 @@ describe('sleCalculationEngine', () => {
       expect(weakSignalClassifier!.affectedClients).toBeGreaterThan(0);
     });
 
-    it('should detect asymmetry uplink issues', () => {
+    it('does not fail a strong-signal client for asymmetric negotiated rates', () => {
+      // Live row from Secondary Site PEEPS, 2026-11-06: -32 dBm, 1201 Mbps down / 6 Mbps up.
       const stations = [
-        { macAddress: 'aa:bb:cc:dd:ee:01', txRate: 10, rxRate: 100, isWired: false },
+        { macAddress: '01', rss: -32, transmittedRate: 1_200_950_000, receivedRate: 6_000_000 },
       ];
-
       const result = computeCoverage(stations, emptyHistoricalData);
-      const asymmetryUp = result.classifiers.find(c => c.id === 'asymmetry_uplink');
-      expect(asymmetryUp!.affectedClients).toBe(1);
+      expect(result.successRate).toBe(100);
     });
 
-    it('should detect asymmetry downlink issues', () => {
+    it('reports asymmetry only among weak-signal clients', () => {
       const stations = [
-        { macAddress: 'aa:bb:cc:dd:ee:01', txRate: 100, rxRate: 10, isWired: false },
+        { macAddress: '01', rssi: -80, txRate: 10, rxRate: 100, isWired: false },
+        { macAddress: '02', rssi: -80, txRate: 100, rxRate: 10, isWired: false },
+        { macAddress: '03', rssi: -50, txRate: 100, rxRate: 10, isWired: false },
       ];
-
       const result = computeCoverage(stations, emptyHistoricalData);
-      const asymmetryDown = result.classifiers.find(c => c.id === 'asymmetry_downlink');
-      expect(asymmetryDown!.affectedClients).toBe(1);
+      expect(result.classifiers.find((c) => c.id === 'asymmetry_uplink')!.affectedClients).toBe(1);
+      expect(result.classifiers.find((c) => c.id === 'asymmetry_downlink')!.affectedClients).toBe(1);
+      expect(result.affectedUserMinutes).toBe(2);
+    });
+
+    it('excludes placeholder RSSI readings from the denominator', () => {
+      const stations = [
+        { macAddress: '01', rss: 65535 },
+        { macAddress: '02', rss: 0 },
+        { macAddress: '03', rss: -55 },
+      ];
+      const result = computeCoverage(stations, emptyHistoricalData);
+      expect(result.totalUserMinutes).toBe(1);
+      expect(result.successRate).toBe(100);
     });
 
     it('should exclude wired stations from calculation', () => {
@@ -252,8 +264,8 @@ describe('sleCalculationEngine', () => {
 
     it('should detect authentication failures', () => {
       const stations = [
-        { macAddress: '01', authenticated: false },
-        { macAddress: '02', authenticated: true },
+        { macAddress: '01', authenticated: false, ipAddress: '10.0.0.1' },
+        { macAddress: '02', authenticated: true, ipAddress: '10.0.0.2' },
       ];
 
       const result = computeSuccessfulConnects(stations, emptyHistoricalData);
@@ -271,6 +283,32 @@ describe('sleCalculationEngine', () => {
       const result = computeSuccessfulConnects(stations, emptyHistoricalData);
       const dhcpClassifier = result.classifiers.find(c => c.id === 'dhcp');
       expect(dhcpClassifier!.affectedClients).toBe(1);
+      // A client with no address counts against the score, not only the classifier.
+      expect(result.successRate).toBe(50);
+    });
+  });
+
+  describe('Gateway station rows', () => {
+    it('counts clients per AP from accessPointSerialNumber', () => {
+      const stations = Array.from({ length: 26 }, (_, i) => ({
+        macAddress: String(i),
+        accessPointSerialNumber: 'AP-1',
+        rss: -50,
+      }));
+      const result = computeCapacity(stations, [{ serialNumber: 'AP-1' }], emptyHistoricalData);
+      expect(result.successRate).toBe(0);
+    });
+
+    it('marks proxy metrics as inferred and invents no cause split', () => {
+      const stations = [{ macAddress: '01', rss: -80 }];
+      const ttc = computeTimeToConnect(stations, emptyHistoricalData);
+      expect(ttc.basis).toBe('inferred');
+      expect(ttc.classifiers).toHaveLength(1);
+      expect(ttc.classifiers[0].affectedClients).toBe(1);
+      const roam = computeRoaming(stations, emptyHistoricalData);
+      expect(roam.basis).toBe('inferred');
+      // No uptime on a Gateway row: the sticky rule is signal alone.
+      expect(roam.affectedUserMinutes).toBe(1);
     });
   });
 

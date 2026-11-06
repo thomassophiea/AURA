@@ -28,6 +28,13 @@ export interface SLEMetric {
    * collection buffer's series mix units (Mbps, seconds, severity scores).
    */
   historyBacked?: boolean;
+  /**
+   * 'measured' when the rule reads the thing it names; 'inferred' when it is a
+   * proxy (e.g. Time to Connect from RSSI, because the Gateway exposes no
+   * connect duration). The UI marks inferred metrics so nobody reads a proxy
+   * as a measurement.
+   */
+  basis?: 'measured' | 'inferred';
 }
 
 /**

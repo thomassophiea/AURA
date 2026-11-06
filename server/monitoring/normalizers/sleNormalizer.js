@@ -35,7 +35,17 @@ function pct(count, total) {
   return total > 0 ? parseFloat(((count / total) * 100).toFixed(1)) : 0;
 }
 
-const rssiOf = (s, fallback = 0) => s.rssi ?? s.rss ?? fallback;
+// RSSI in dBm, or null for a Gateway placeholder (0, 65535, -10000 …). Same
+// rule as validRssi in src/services/sleCalculationEngine.ts.
+const validRssi = (s) => {
+  const v = s.rssi ?? s.rss;
+  return typeof v === 'number' && v < 0 && v >= -120 ? v : null;
+};
+const stationApSerial = (s) => s.accessPointSerialNumber || s.apSerialNumber || s.apSerial || '';
+const hasNoIp = (s) => {
+  const ip = s.ipAddress ?? s.ip ?? s.clientIp;
+  return !ip || ip === '0.0.0.0' || ip === 'N/A';
+};
 const txOf = (s) => s.transmittedRate || s.txRate || 0;
 const rxOf = (s) => s.receivedRate || s.rxRate || 0;
 
@@ -51,24 +61,10 @@ function countAffectedStations(stations, predicates) {
 }
 
 /** Coverage: weak signal or badly asymmetric rates. */
-function coverageAffected(wireless, thresholds) {
+function coverageAffected(scorable, thresholds) {
+  // Signal alone: negotiated-rate asymmetry is normal on healthy idle clients.
   const min = thresholds.coverage.rssiMin;
-  return countAffectedStations(wireless, [
-    (s) => {
-      const rssi = rssiOf(s);
-      return rssi !== 0 && rssi < min;
-    },
-    (s) => {
-      const tx = txOf(s);
-      const rx = rxOf(s);
-      return tx > 0 && rx > 0 && rx / tx > 3;
-    },
-    (s) => {
-      const tx = txOf(s);
-      const rx = rxOf(s);
-      return tx > 0 && rx > 0 && tx / rx > 3;
-    },
-  ]);
+  return scorable.filter((s) => validRssi(s) < min).length;
 }
 
 /** Throughput: below the minimum rate while actually passing traffic. */
@@ -114,7 +110,7 @@ function apHealthAffected(aps) {
 function capacityCounts(wireless, aps, thresholds) {
   const perAp = new Map();
   for (const s of wireless) {
-    const serial = s.apSerialNumber || s.apSerial || '';
+    const serial = stationApSerial(s);
     if (serial) perAp.set(serial, (perAp.get(serial) || 0) + 1);
   }
   const total = aps.length || perAp.size;
@@ -124,21 +120,23 @@ function capacityCounts(wireless, aps, thresholds) {
   return { total, affected: overloaded };
 }
 
-/** Successful connects: authentication outcome across all stations, wired included. */
+/** Successful connects: explicit auth failure, or a wireless client with no IP. */
 function successfulConnectsAffected(stations) {
-  return stations.filter((s) => s.authenticated === false).length;
+  return stations.filter(
+    (s) => s.authenticated === false || (!s.isWired && hasNoIp(s))
+  ).length;
 }
 
-/** Time to connect: weak signal is the only proxy the snapshot API exposes. */
-function timeToConnectAffected(wireless, thresholds) {
-  return wireless.filter((s) => rssiOf(s, -50) < thresholds.timeToConnect.slowConnectRssi).length;
+/** Time to connect (inferred): weak signal is the only proxy the snapshot API exposes. */
+function timeToConnectAffected(scorable, thresholds) {
+  return scorable.filter((s) => validRssi(s) < thresholds.timeToConnect.slowConnectRssi).length;
 }
 
-/** Roaming: sticky clients — poor signal held for longer than the dwell threshold. */
-function roamingAffected(wireless, thresholds) {
+/** Roaming (inferred): sticky — poor signal, held > dwell when uptime is reported. */
+function roamingAffected(scorable, thresholds) {
   const { stickyRssi, stickyUptimeSeconds } = thresholds.roaming;
-  return wireless.filter(
-    (s) => rssiOf(s, -50) < stickyRssi && (s.uptime || 0) > stickyUptimeSeconds
+  return scorable.filter(
+    (s) => validRssi(s) < stickyRssi && (s.uptime == null || s.uptime > stickyUptimeSeconds)
   ).length;
 }
 
@@ -169,18 +167,20 @@ export function normalizeSleSamples(stations, aps, context) {
   const stationRows = Array.isArray(stations) ? stations : [];
   const apRows = Array.isArray(aps) ? aps : [];
   const wireless = stationRows.filter((s) => !s.isWired);
+  // Signal-based rules only score clients with a real RSSI reading.
+  const scorable = wireless.filter((s) => validRssi(s) !== null);
 
   const capacity = capacityCounts(wireless, apRows, thresholds);
 
   /** [metricName, denominator, affectedCount] */
   const definitions = [
-    ['coverage', wireless.length, coverageAffected(wireless, thresholds)],
+    ['coverage', scorable.length, coverageAffected(scorable, thresholds)],
     ['throughput', wireless.length, throughputAffected(wireless, thresholds)],
     ['ap_health', apRows.length, apHealthAffected(apRows)],
     ['capacity', capacity.total, capacity.affected],
     ['successful_connects', stationRows.length, successfulConnectsAffected(stationRows)],
-    ['time_to_connect', wireless.length, timeToConnectAffected(wireless, thresholds)],
-    ['roaming', wireless.length, roamingAffected(wireless, thresholds)],
+    ['time_to_connect', scorable.length, timeToConnectAffected(scorable, thresholds)],
+    ['roaming', scorable.length, roamingAffected(scorable, thresholds)],
   ];
 
   // Anchored to the observation, which for these snapshot APIs is collection

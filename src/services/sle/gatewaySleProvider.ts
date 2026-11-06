@@ -48,6 +48,22 @@ async function loadControllerData(
       }
     }
     apiService.setBaseUrl(originalBaseUrl === '/api/management' ? null : originalBaseUrl);
+
+    // Org navigation with a site picked: the fetch above is estate-wide, so
+    // narrow it to that site. Without this, Secondary Site PEEPS (1 AP) scored
+    // AP Health 13.3% from every Gateway's 15 APs (2026-11-06).
+    if (siteFilter) {
+      const siteName = (context.siteName || '').trim().toLowerCase();
+      stationsArr = stationsArr.filter(
+        (s) =>
+          s.siteId === siteFilter ||
+          (siteName && String(s.siteName || '').trim().toLowerCase() === siteName)
+      );
+      // An AP row's site is `hostSite` (a name) only — no siteId.
+      apsArr = siteName
+        ? apsArr.filter((ap) => String(ap.hostSite || '').trim().toLowerCase() === siteName)
+        : [];
+    }
   } else {
     // Single controller
     const [stationsData, apsData] = await Promise.all([

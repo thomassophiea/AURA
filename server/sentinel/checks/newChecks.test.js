@@ -3,15 +3,21 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('../../validationEngine/xccClient.js', () => ({
   fetchXcc: vi.fn(),
 }));
-vi.mock('./netProbe.js', () => ({
-  probeHost: vi.fn(),
-  isLoopback: (h) => /^127\./.test(h) || h === 'localhost',
-  tcpConnect: vi.fn(),
-  pingHost: vi.fn(),
-}));
+vi.mock('./netProbe.js', async (importOriginal) => {
+  const real = await importOriginal();
+  return {
+    ...real,
+    probeHost: vi.fn(),
+    tcpConnect: vi.fn(),
+    pingHost: vi.fn(),
+    dnsProbe: vi.fn(),
+    icmpAvailable: vi.fn(async () => true),
+    probeVantage: vi.fn(() => 'lan'),
+  };
+});
 
 import { fetchXcc } from '../../validationEngine/xccClient.js';
-import { probeHost } from './netProbe.js';
+import { probeHost, dnsProbe, probeVantage } from './netProbe.js';
 import { runCertExpiryCheck } from './certExpiryCheck.js';
 import { runFirmwareConsistencyCheck } from './firmwareConsistencyCheck.js';
 import { runDnsReachabilityCheck, parseDnsServers } from './dnsReachabilityCheck.js';
@@ -23,6 +29,8 @@ const OPTS = { authToken: 'x', controllerUrl: 'https://controller.example:443' }
 beforeEach(() => {
   fetchXcc.mockReset();
   probeHost.mockReset();
+  dnsProbe.mockReset();
+  probeVantage.mockReturnValue('lan');
 });
 
 function certIn(days) {
@@ -86,6 +94,37 @@ describe('firmwareConsistencyCheck', () => {
     expect(alerts[0].message).toContain('majority on 10.9.1');
     expect(alerts[0].message).toContain('AP3 on 10.7.0');
   });
+
+  it('skips offline APs that report no version instead of calling it a second version', async () => {
+    fetchXcc.mockResolvedValue({
+      data: [
+        { apName: 'AP1', hardwareType: 'AP5022', softwareVersion: '10.21.1' },
+        { apName: 'AP2', hardwareType: 'AP5022', softwareVersion: '' },
+        { apName: 'AP3', hardwareType: 'AP5022', softwareVersion: '' },
+      ],
+    });
+    const { alerts, evidence } = await runFirmwareConsistencyCheck(OPTS);
+    expect(alerts).toEqual([]);
+    expect(evidence.unknownVersionAps).toBe(2);
+  });
+
+  it('compares only the selected site\'s APs', async () => {
+    fetchXcc.mockImplementation(async (path) => {
+      if (path === '/v1/aps') {
+        return [
+          { apName: 'Here', serialNumber: 'S1', hardwareType: 'AP5020', softwareVersion: '10.9.1' },
+          { apName: 'There', serialNumber: 'S2', hardwareType: 'AP5020', softwareVersion: '10.7.0' },
+        ];
+      }
+      if (path.startsWith('/v3/sites/')) {
+        return { siteName: 'HQ', deviceGroups: [{ apSerialNumbers: ['S1'] }] };
+      }
+      return null;
+    });
+    const { alerts, evidence } = await runFirmwareConsistencyCheck({ ...OPTS, siteId: 'hq' });
+    expect(alerts).toEqual([]);
+    expect(evidence.scope).toBe('site HQ');
+  });
 });
 
 describe('dnsReachabilityCheck', () => {
@@ -101,7 +140,7 @@ describe('dnsReachabilityCheck', () => {
     const { alerts, evidence } = await runDnsReachabilityCheck(OPTS);
     expect(alerts).toEqual([]);
     expect(evidence.summary).toContain('nothing to verify');
-    expect(probeHost).not.toHaveBeenCalled();
+    expect(dnsProbe).not.toHaveBeenCalled();
   });
 
   it('raises a critical for an unreachable advertised DNS server', async () => {
@@ -111,13 +150,26 @@ describe('dnsReachabilityCheck', () => {
         { name: 'Guest', dhcpMode: 'DHCPServer', dhcpDnsServers: '10.0.0.53, 9.9.9.9' },
       ],
     });
-    probeHost.mockImplementation(async (host) => ({ reachable: host === '9.9.9.9' }));
+    dnsProbe.mockImplementation(async (host) => ({
+      outcome: host === '9.9.9.9' ? 'reply' : 'silent',
+    }));
     const { alerts, evidence } = await runDnsReachabilityCheck(OPTS);
     expect(alerts).toHaveLength(1);
     expect(alerts[0].severity).toBe('critical');
     expect(alerts[0].target).toBe('10.0.0.53');
     expect(alerts[0].message).toContain('Corp, Guest');
     expect(evidence.summary).toContain('1/2');
+  });
+
+  it('reports a private resolver as unverified when AURA is cloud-hosted', async () => {
+    probeVantage.mockReturnValue('cloud');
+    fetchXcc.mockResolvedValue({
+      data: [{ name: 'Corp', dhcpMode: 'DHCPServer', dhcpDnsServers: '10.0.0.53' }],
+    });
+    dnsProbe.mockResolvedValue({ outcome: 'silent' });
+    const { alerts } = await runDnsReachabilityCheck(OPTS);
+    expect(alerts[0].severity).toBe('info');
+    expect(alerts[0].context.result).toBe('unverified');
   });
 });
 
