@@ -4082,6 +4082,27 @@ class ApiService {
   }
 
   /**
+   * Per-AP state. Unlike the bulk /v1/state/aps it carries
+   * `controllerApTunnelStatus`, which is how a remote (WAN-tunnelled) AP is told
+   * apart from a campus one — see src/lib/remoteAp.ts.
+   * Endpoint: GET /v1/state/aps/{serial}
+   */
+  async getAccessPointState(serialNumber: string): Promise<Record<string, unknown> | null> {
+    try {
+      const response = await this.makeAuthenticatedRequest(
+        `/v1/state/aps/${encodeURIComponent(serialNumber)}`,
+        {},
+        10000
+      );
+      if (!response.ok) return null;
+      const data = await response.json();
+      return data && typeof data === 'object' ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Get venue statistics for a site (comprehensive analytics)
    * Endpoint: GET /v3/sites/{siteId}/report/venue
    */

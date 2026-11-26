@@ -35,6 +35,7 @@ import {
 import { apiService, APDetails, APStation, APAlarm, APAlarmCategory } from '../services/api';
 import { DetailRow } from './ui/DetailRow';
 import { formatDuration } from '@/lib/units';
+import { useRemoteAps } from '../hooks/useRemoteAps';
 import { APEventsTimeline } from './APEventsTimeline';
 import { APInsights, APInsightsFullScreen } from './APInsights';
 import { toast } from 'sonner';
@@ -364,6 +365,8 @@ interface AccessPointDetailProps {
 export function AccessPointDetail({ serialNumber, apData }: AccessPointDetailProps) {
   const isXiq = apData?._source === 'xiq';
   const [apDetails, setApDetails] = useState<APDetails | null>(null);
+  // Remote (WAN-tunnelled) APs have no real wired telemetry — see lib/remoteAp.ts
+  const { remote: remoteAps, checked: remoteChecked } = useRemoteAps([serialNumber]);
   const [stations, setStations] = useState<APStation[]>([]);
   const [events, setEvents] = useState<APAlarm[]>([]);
   const [eventCategories, setEventCategories] = useState<APAlarmCategory[]>([]);
@@ -514,8 +517,6 @@ export function AccessPointDetail({ serialNumber, apData }: AccessPointDetailPro
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [serialNumber]);
-
-
 
   if (isLoading) {
     return (
@@ -736,6 +737,32 @@ export function AccessPointDetail({ serialNumber, apData }: AccessPointDetailPro
 
       {/* Ethernet Status */}
       {(() => {
+        const remotePeer = remoteAps[serialNumber];
+        if (remotePeer) {
+          return (
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center justify-between">
+                  <div className="flex items-center space-x-2">
+                    <Cable className="h-4 w-4" />
+                    <span>Ethernet Status</span>
+                  </div>
+                  <Badge variant="outline">Remote AP</Badge>
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">
+                  This AP tunnels to the Gateway over the WAN ({remotePeer}). The Gateway does not
+                  report wired-link speed, duplex or PoE for remote APs, so cable health is not
+                  assessed.
+                </p>
+              </CardContent>
+            </Card>
+          );
+        }
+        // Hold the card until the AP is classified, so a remote AP never
+        // flashes a cable fault built from placeholder port values.
+        if (!remoteChecked.has(serialNumber)) return null;
         const cableHealth = analyzeCableHealth(apDetails);
         const apAny = apDetails as any;
         const hasEthData = apAny.ethSpeed || apAny.ethMode || apAny.ethPowerStatus;

@@ -11,6 +11,7 @@ import { Input } from './ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { SearchFilterBar } from './SearchFilterBar';
 import { useCompoundSearch } from '../hooks/useCompoundSearch';
+import { useRemoteAps } from '../hooks/useRemoteAps';
 import { useSourceSites } from '../hooks/useSourceSites';
 import { dedupeAccessPointsBySerial } from '../lib/dedupeAccessPoints';
 import { SourceSiteSelector } from './SourceSiteSelector';
@@ -577,7 +578,9 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
   const [apMetrics, setApMetrics] = useState<
     Record<string, { cpuUsage?: number; memoryUsage?: number }>
   >({});
-  const [isLoading, setIsLoading] = useState(() => readSnapshot(SNAPSHOT_KEYS.accessPoints) === null);
+  const [isLoading, setIsLoading] = useState(
+    () => readSnapshot(SNAPSHOT_KEYS.accessPoints) === null
+  );
   const [isLoadingClients, setIsLoadingClients] = useState(false);
   const [isLoadingMetrics, setIsLoadingMetrics] = useState(false);
   const [meshRoles, setMeshRoles] = useState<Map<string, 'BASE' | 'RELAY'>>(new Map());
@@ -764,6 +767,28 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
     return healthMap;
   }, [accessPoints]);
 
+  // A remote (WAN-tunnelled) AP has no real wired telemetry — the Gateway hands
+  // back placeholder port values — so its cable verdict is withheld. Only APs
+  // the check would flag are classified (one state read each), and the icon
+  // waits for that classification so it never flashes a false fault.
+  const cableFlaggedSerials = useMemo(
+    () =>
+      Object.entries(cableHealthMap)
+        .filter(([, h]) => h.status === 'warning' || h.status === 'critical')
+        .map(([sn]) => sn),
+    [cableHealthMap]
+  );
+  const { remote: remoteAps, checked: remoteChecked } = useRemoteAps(cableFlaggedSerials);
+  const shownCableHealth = useCallback(
+    (serial: string): CableHealthResult | undefined => {
+      const health = cableHealthMap[serial];
+      if (!health || (health.status !== 'warning' && health.status !== 'critical')) return health;
+      if (remoteAps[serial] || !remoteChecked.has(serial)) return undefined;
+      return health;
+    },
+    [cableHealthMap, remoteAps, remoteChecked]
+  );
+
   useEffect(() => {
     loadData();
   }, []);
@@ -790,7 +815,6 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
   }, []);
 
   // No visibility-change auto-reload — user can manually refresh.
-
 
   const loadData = async () => {
     setError('');
@@ -1323,7 +1347,7 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
       }
       case 'cableHealth': {
         // Sort by severity: critical=0, warning=1, unknown=2, good=3
-        const health = cableHealthMap[ap.serialNumber];
+        const health = shownCableHealth(ap.serialNumber);
         if (!health) return 2;
         if (health.status === 'critical') return 0;
         if (health.status === 'warning') return 1;
@@ -1668,7 +1692,11 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
     let clients = 0;
     const models = new Set<string>();
     filteredAccessPoints.forEach((ap) => {
-      wifiGen[getWifiGeneration(ap.model || ap.hardwareType || (ap as any).apModel || (ap as any).platformName)]++;
+      wifiGen[
+        getWifiGeneration(
+          ap.model || ap.hardwareType || (ap as any).apModel || (ap as any).platformName
+        )
+      ]++;
       if (isAPOnline(ap)) online++;
       clients += Number(getClientCount(ap)) || 0;
       const m = ap.hardwareType || ap.model;
@@ -1678,7 +1706,6 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
     return { total, wifiGen, online, offline: total - online, clients, models: models.size };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filteredAccessPoints, clientCounts]);
-
 
   // Helper function to format uptime from seconds
   const formatUptime = (seconds: number): string => {
@@ -1706,7 +1733,7 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
           <div className="flex items-center justify-center">{getConnectionStatusIcon(ap)}</div>
         );
       case 'apName': {
-        const apCableHealth = cableHealthMap[ap.serialNumber];
+        const apCableHealth = shownCableHealth(ap.serialNumber);
         return (
           <div className="flex min-w-0 items-center gap-2">
             <span className="truncate" title={getAPName(ap)}>
@@ -1746,25 +1773,33 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
                           : 'Possible Cable Issue'}
                       </p>
 
-                      {/* Speed info */}
-                      <p className="mt-1">
-                        <span
-                          className={
-                            apCableHealth.status === 'critical'
-                              ? 'text-[color:var(--status-error)]'
-                              : 'text-[color:var(--status-warning)]'
-                          }
-                        >
-                          {apCableHealth.speedDisplay}
-                        </span>{' '}
-                        (expected{' '}
-                        <span className="text-[color:var(--status-success)]">
-                          {apCableHealth.expectedSpeedMbps >= 1000
-                            ? `${apCableHealth.expectedSpeedMbps / 1000}Gbps`
-                            : `${apCableHealth.expectedSpeedMbps}Mbps`}
-                        </span>
+                      {/* What was measured: the speed shortfall when that is the
+                          problem, otherwise the issue itself — never a
+                          "1Gbps (expected 1Gbps)" line that contradicts the header */}
+                      {apCableHealth.issues[0]?.type.startsWith('speed') ? (
+                        <p className="mt-1">
+                          <span
+                            className={
+                              apCableHealth.status === 'critical'
+                                ? 'text-[color:var(--status-error)]'
+                                : 'text-[color:var(--status-warning)]'
+                            }
+                          >
+                            {apCableHealth.speedDisplay}
+                          </span>{' '}
+                          (expected{' '}
+                          <span className="text-[color:var(--status-success)]">
+                            {apCableHealth.expectedSpeedMbps >= 1000
+                              ? `${apCableHealth.expectedSpeedMbps / 1000}Gbps`
+                              : `${apCableHealth.expectedSpeedMbps}Mbps`}
+                          </span>
+                          )
+                        </p>
+                      ) : (
+                        apCableHealth.issues[0] && (
+                          <p className="mt-1">{apCableHealth.issues[0].description}</p>
                         )
-                      </p>
+                      )}
 
                       {/* Recommendation */}
                       {apCableHealth.issues && apCableHealth.issues.length > 0 && (
@@ -1866,7 +1901,7 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
       case 'ethMode':
         return <span className="text-sm">{(ap as any).ethMode || '-'}</span>;
       case 'ethSpeed': {
-        const ethHealth = cableHealthMap[ap.serialNumber];
+        const ethHealth = shownCableHealth(ap.serialNumber);
         const ethSpeedValue = (ap as any).ethSpeed || '-';
         if (ethHealth && (ethHealth.status === 'warning' || ethHealth.status === 'critical')) {
           return (
@@ -1915,7 +1950,23 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
         return <span className="text-sm text-muted-foreground">-</span>;
       }
       case 'cableHealth': {
-        const cableHealth = cableHealthMap[ap.serialNumber];
+        if (remoteAps[ap.serialNumber]) {
+          return (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="text-sm text-muted-foreground cursor-help">Remote AP</span>
+              </TooltipTrigger>
+              <TooltipContent side="top" className="max-w-xs">
+                <p>
+                  Tunnels to the Gateway over the WAN ({remoteAps[ap.serialNumber]}). The Gateway
+                  does not report wired-link telemetry for remote APs, so cable health is not
+                  assessed.
+                </p>
+              </TooltipContent>
+            </Tooltip>
+          );
+        }
+        const cableHealth = shownCableHealth(ap.serialNumber);
         if (!cableHealth || cableHealth.status === 'unknown') {
           return <span className="text-sm text-muted-foreground">-</span>;
         }
@@ -2484,10 +2535,10 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
       {/* Cable Health Alert Banner */}
       {(() => {
         const criticalAPs = accessPoints.filter(
-          (ap) => cableHealthMap[ap.serialNumber]?.status === 'critical'
+          (ap) => shownCableHealth(ap.serialNumber)?.status === 'critical'
         );
         const warningAPs = accessPoints.filter(
-          (ap) => cableHealthMap[ap.serialNumber]?.status === 'warning'
+          (ap) => shownCableHealth(ap.serialNumber)?.status === 'warning'
         );
 
         if (criticalAPs.length === 0 && warningAPs.length === 0) return null;
@@ -3084,20 +3135,24 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
                       <p className="text-muted-foreground text-xs uppercase tracking-wide mb-2">
                         Deployed At
                       </p>
-                      {Array.from(new Set(modelAPs.map((ap) => resolveOs1SiteLabel(ap)))).map((site) => {
-                        const count = modelAPs.filter((ap) => resolveOs1SiteLabel(ap) === site).length;
-                        return (
-                          <div
-                            key={site}
-                            className="flex items-center justify-between py-1.5 border-b border-border last:border-0"
-                          >
-                            <span className="truncate flex-1">{site}</span>
-                            <span className="text-xs text-muted-foreground ml-2">
-                              {count} AP{count !== 1 ? 's' : ''}
-                            </span>
-                          </div>
-                        );
-                      })}
+                      {Array.from(new Set(modelAPs.map((ap) => resolveOs1SiteLabel(ap)))).map(
+                        (site) => {
+                          const count = modelAPs.filter(
+                            (ap) => resolveOs1SiteLabel(ap) === site
+                          ).length;
+                          return (
+                            <div
+                              key={site}
+                              className="flex items-center justify-between py-1.5 border-b border-border last:border-0"
+                            >
+                              <span className="truncate flex-1">{site}</span>
+                              <span className="text-xs text-muted-foreground ml-2">
+                                {count} AP{count !== 1 ? 's' : ''}
+                              </span>
+                            </div>
+                          );
+                        }
+                      )}
                     </div>
                     <div className="space-y-1">
                       <p className="text-muted-foreground text-xs uppercase tracking-wide mb-2">
@@ -3380,9 +3435,7 @@ export function AccessPoints({ onShowDetail, onShowClientDetail }: AccessPointsP
                           {
                             label: 'Power draw',
                             value:
-                              apDetails?.pwrUsage != null
-                                ? `${apDetails.pwrUsage} W`
-                                : undefined,
+                              apDetails?.pwrUsage != null ? `${apDetails.pwrUsage} W` : undefined,
                           },
                           { label: 'Ethernet', value: ethernet },
                           {
