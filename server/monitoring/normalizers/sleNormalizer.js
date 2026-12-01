@@ -18,6 +18,7 @@
  */
 
 import { METRIC_FAMILIES } from '../metricRegistry.js';
+import { normalizeStationRates } from './stationRates.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -91,7 +92,9 @@ function apHealthAffected(aps) {
     // Same rule as computeAPHealth in src/services/sleCalculationEngine.ts.
     const lowPower =
       Boolean(apRow.lowPower) ||
-      String(apRow.powerMode || '').toLowerCase().includes('low') ||
+      String(apRow.powerMode || '')
+        .toLowerCase()
+        .includes('low') ||
       String(apRow.ethPowerStatus || '').toLowerCase() === 'low';
     const bad =
       status.includes('disconnect') ||
@@ -122,9 +125,7 @@ function capacityCounts(wireless, aps, thresholds) {
 
 /** Successful connects: explicit auth failure, or a wireless client with no IP. */
 function successfulConnectsAffected(stations) {
-  return stations.filter(
-    (s) => s.authenticated === false || (!s.isWired && hasNoIp(s))
-  ).length;
+  return stations.filter((s) => s.authenticated === false || (!s.isWired && hasNoIp(s))).length;
 }
 
 /** Time to connect (inferred): weak signal is the only proxy the snapshot API exposes. */
@@ -164,7 +165,8 @@ export function normalizeSleSamples(stations, aps, context) {
     thresholds = DEFAULT_SLE_THRESHOLDS,
   } = context;
 
-  const stationRows = Array.isArray(stations) ? stations : [];
+  // Rates in bps whatever the Gateway build reports (11.01 = kbps).
+  const stationRows = normalizeStationRates(Array.isArray(stations) ? stations : []);
   const apRows = Array.isArray(aps) ? aps : [];
   const wireless = stationRows.filter((s) => !s.isWired);
   // Signal-based rules only score clients with a real RSSI reading.

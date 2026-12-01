@@ -3,6 +3,7 @@ import { cacheService, CACHE_TTL } from './cache';
 import { logger } from './logger';
 import { isSystemSiteKey } from './siteCatalog';
 import { parseMuEvents } from '../lib/muEvents';
+import { normalizeStationRates } from '../lib/stationRates';
 
 /**
  * How long a completed GET stays replayable.
@@ -1577,7 +1578,7 @@ class ApiService {
       throw new Error(`Failed to fetch AP stations: ${response.status} ${response.statusText}`);
     }
     const data = await response.json();
-    return Array.isArray(data) ? data : [];
+    return normalizeStationRates(Array.isArray(data) ? data : []);
   }
 
   /**
@@ -1884,14 +1885,17 @@ class ApiService {
    * failed site read, or an estate too large for a bounded fan-out.
    */
   async fetchEstateStations(): Promise<Station[]> {
+    // Rates leave here in bps whatever unit the Gateway build uses (11.01 = kbps).
     const viaSites = await this.stationsBySite().catch(() => null);
-    if (viaSites) return viaSites;
+    if (viaSites) return normalizeStationRates(viaSites);
     const response = await this.makeAuthenticatedRequest('/v1/stations', {}, 30000);
     if (!response.ok) {
       throw new Error(`Failed to fetch stations: ${response.status} ${response.statusText}`);
     }
     const data = await response.json();
-    return Array.isArray(data) ? data : data?.stations || data?.clients || data?.data || [];
+    return normalizeStationRates(
+      Array.isArray(data) ? data : data?.stations || data?.clients || data?.data || []
+    );
   }
 
   private async stationsBySite(): Promise<Station[] | null> {
@@ -1963,7 +1967,7 @@ class ApiService {
           throw new Error(`Failed to fetch stations: ${response.status} ${response.statusText}`);
         }
         const data = await response.json();
-        return Array.isArray(data) ? data : [];
+        return normalizeStationRates(Array.isArray(data) ? data : []);
       });
     } catch (error) {
       if (
@@ -2496,7 +2500,7 @@ class ApiService {
       );
     }
     const data = await response.json();
-    return Array.isArray(data) ? data : [];
+    return normalizeStationRates(Array.isArray(data) ? data : []);
   }
 
   // Sites API methods
