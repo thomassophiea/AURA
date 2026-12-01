@@ -2,6 +2,7 @@ import { toast } from 'sonner';
 import { cacheService, CACHE_TTL } from './cache';
 import { logger } from './logger';
 import { isSystemSiteKey } from './siteCatalog';
+import { parseMuEvents } from '../lib/muEvents';
 
 /**
  * How long a completed GET stays replayable.
@@ -614,32 +615,34 @@ class ApiService {
       return existing.then((r) => r.clone());
     }
 
-    const promise = this._executeAuthenticatedRequest(endpoint, options, timeoutMs, false, (extend) =>
-      this.inflightDeadlines.set(key, extend)
-    ).then(
-      async (response) => {
-        // Only successful JSON responses are worth replaying; errors and
-        // redirects must re-hit the controller so transient failures recover.
-        if (response.ok) {
-          try {
-            const body = await response.clone().text();
-            this.burstCache.set(key, {
-              body,
-              status: response.status,
-              statusText: response.statusText,
-              at: Date.now(),
-            });
-            if (this.burstCache.size > MAX_BURST_ENTRIES) {
-              const oldest = this.burstCache.keys().next().value;
-              if (oldest !== undefined) this.burstCache.delete(oldest);
-            }
-          } catch {
-            // Unreadable body — just don't cache it.
+    const promise = this._executeAuthenticatedRequest(
+      endpoint,
+      options,
+      timeoutMs,
+      false,
+      (extend) => this.inflightDeadlines.set(key, extend)
+    ).then(async (response) => {
+      // Only successful JSON responses are worth replaying; errors and
+      // redirects must re-hit the controller so transient failures recover.
+      if (response.ok) {
+        try {
+          const body = await response.clone().text();
+          this.burstCache.set(key, {
+            body,
+            status: response.status,
+            statusText: response.statusText,
+            at: Date.now(),
+          });
+          if (this.burstCache.size > MAX_BURST_ENTRIES) {
+            const oldest = this.burstCache.keys().next().value;
+            if (oldest !== undefined) this.burstCache.delete(oldest);
           }
+        } catch {
+          // Unreadable body — just don't cache it.
         }
-        return response;
       }
-    );
+      return response;
+    });
 
     this.inflightRequests.set(key, promise);
     promise
@@ -1674,8 +1677,7 @@ class ApiService {
     if (servable.includes(up)) return { token: up, trimToMs: null };
     const wantMs = ApiService.REPORT_DURATION_MS[up];
     if (!wantMs) return { token: '3H', trimToMs: null };
-    const token =
-      servable.find((t) => ApiService.REPORT_DURATION_MS[t] >= wantMs) ?? '14D';
+    const token = servable.find((t) => ApiService.REPORT_DURATION_MS[t] >= wantMs) ?? '14D';
     return { token, trimToMs: wantMs };
   }
 
@@ -1816,7 +1818,13 @@ class ApiService {
     const { token, trimToMs } = this.resolveReportDuration(duration);
     const endpoint = `/v1/report/stations/${encodeURIComponent(macAddress)}?noCache=${noCache}&duration=${token}&resolution=${resolution}&widgetList=${widgetList}`;
 
-    logger.log('[API] Fetching Client insights:', { macAddress, duration, token, resolution, mode });
+    logger.log('[API] Fetching Client insights:', {
+      macAddress,
+      duration,
+      token,
+      resolution,
+      mode,
+    });
 
     try {
       // 'all' mode asks for 11 widgets in one report — far too slow for the 6s
@@ -1891,7 +1899,10 @@ class ApiService {
     const CONCURRENCY = 6;
     const [sites, aps] = await Promise.all([this.getSites(), this.getAccessPoints()]);
     const ids = (sites || [])
-      .map((site) => (site as { id?: string; siteId?: string }).id ?? (site as { siteId?: string }).siteId)
+      .map(
+        (site) =>
+          (site as { id?: string; siteId?: string }).id ?? (site as { siteId?: string }).siteId
+      )
       .filter((id): id is string => Boolean(id));
     if (ids.length === 0 || ids.length > MAX_SITES) return null;
     if ((aps || []).some((ap) => !ap.hostSite)) return null;
@@ -3786,10 +3797,11 @@ class ApiService {
 
   /**
    * Fetch station events (connection, roaming, authentication history)
-   * Tries multiple endpoints in order:
-   * 1. GET /v1/stations/events/{macaddress} (direct endpoint)
-   * 2. GET /platformmanager/v2/logging/stations/events/query
+   * Tries sources in order:
+   * 1. GET /v1/stations/{mac}/report?duration=3H&widgetList=muEvent
+   * 2. GET /platformmanager/v2/logging/stations/events/query (dead on 11.01: 500 at 31 s)
    * 3. Fallback: Use audit logs filtered by MAC address
+   * (/v1/stations/events/{mac} is disabled on the Gateway and is not tried.)
    */
   async fetchStationEvents(
     macAddress: string,
@@ -3807,23 +3819,10 @@ class ApiService {
 
       logger.log(`[API] Attempting to fetch station events for MAC: ${macAddress}`);
 
-      // Try the direct v1 endpoint first
-      try {
-        const directEndpoint = `/v1/stations/events/${encodeURIComponent(macAddress)}`;
-        logger.log(`[API] Trying direct endpoint: ${directEndpoint}`);
-        const directResponse = await this.makeAuthenticatedRequest(directEndpoint, {}, 10000);
-
-        if (directResponse.ok) {
-          const data = await directResponse.json();
-          const events = Array.isArray(data) ? data : data.events || data.stationEvents || [];
-          if (events.length > 0) {
-            logger.log(`[API] ✓ Loaded ${events.length} station events from direct endpoint`);
-            return this.normalizeStationEvents(events);
-          }
-        }
-      } catch (e) {
-        logger.log('[API] Direct endpoint failed, trying platformmanager endpoint...');
-      }
+      // The muEvent station-report widget is the timeline that works on this
+      // Gateway — see src/lib/muEvents.ts for why the other routes are dead.
+      const muEvents = await this.fetchMuEvents(macAddress);
+      if (muEvents.length > 0) return muEvents;
 
       // Try platformmanager endpoint
       const primaryEndpoint = `/platformmanager/v2/logging/stations/events/query?query=${encodeURIComponent(macAddress)}&startTime=${start}&endTime=${end}&noCache=${noCache}`;
@@ -3967,6 +3966,29 @@ class ApiService {
     return eventType.charAt(0).toUpperCase() + eventType.slice(1);
   }
 
+  /** Raw station report carrying the muEvent widget, or null when unavailable. */
+  private async fetchStationMuEventReport(macAddress: string): Promise<unknown | null> {
+    try {
+      const response = await this.makeAuthenticatedRequest(
+        `/v1/stations/${encodeURIComponent(macAddress)}/report?duration=3H&widgetList=muEvent`,
+        {},
+        15000
+      );
+      if (!response.ok) {
+        logger.warn(`[API] Station muEvent report returned ${response.status}`);
+        return null;
+      }
+      return await response.json();
+    } catch (error) {
+      logger.warn('[API] Station muEvent report failed:', error);
+      return null;
+    }
+  }
+
+  private async fetchMuEvents(macAddress: string): Promise<StationEvent[]> {
+    return parseMuEvents(await this.fetchStationMuEventReport(macAddress), macAddress);
+  }
+
   /**
    * Fetch combined station events including AP events and RRM (SmartRF) events
    * This provides event correlation data for the Roaming Trail view
@@ -3984,23 +4006,19 @@ class ApiService {
     };
 
     try {
-      const noCache = Date.now();
-      const endpoint = `/v1/report/stations/${encodeURIComponent(macAddress)}?noCache=${noCache}&duration=${duration}&resolution=${resolution}&widgetList=muEvent`;
-
-      logger.log(`[API] Fetching correlated events for MAC: ${macAddress}`);
-      const response = await this.makeAuthenticatedRequest(endpoint, {}, 15000);
-
-      if (!response.ok) {
-        logger.warn(`[API] Correlated events API returned ${response.status}`);
-        // Fall back to regular station events
+      // `duration`/`resolution` are kept for callers but not sent: the Gateway
+      // accepts only duration=3H on station reports (24H → 500 after 31 s), and
+      // muEvent returns days of history regardless. The old
+      // /v1/report/stations/{mac} path 404s.
+      void duration;
+      void resolution;
+      const report = await this.fetchStationMuEventReport(macAddress);
+      if (!report) {
         const stationEvents = await this.fetchStationEvents(macAddress);
         return { ...emptyResponse, stationEvents };
       }
-
-      const data = await response.json();
-
-      // Normalize station events
-      const stationEvents = this.normalizeStationEvents(data.stationEvents || []);
+      const data = report as any;
+      const stationEvents = parseMuEvents(report, macAddress);
 
       // Normalize AP events
       const apEvents: APEvent[] = (data.apEvents || []).map((event: any) => ({
