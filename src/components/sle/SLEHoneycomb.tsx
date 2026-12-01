@@ -51,6 +51,9 @@ export function SLEHoneycomb({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [rootCause, setRootCause] = useState<SLERootCause | null>(null);
+  // Highlighted trend window, tagged with the metric it belongs to so switching
+  // hexes never carries a stale selection across.
+  const [trendWindowFor, setTrendWindowFor] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
   const [containerW, setContainerW] = useState(800);
@@ -281,7 +284,17 @@ export function SLEHoneycomb({
               {selected.successRate.toFixed(1)}%
             </span>
           </div>
-          <SLETrendStrip sle={selected} />
+          <SLETrendStrip
+            key={selected.id}
+            sle={selected}
+            onWindowChange={(w) => setTrendWindowFor(w ? selected.id : null)}
+          />
+          {trendWindowFor === selected.id && (
+            <p className="px-5 pt-3 text-[11px] text-white/60">
+              Clients, outcome and root cause below show the current state — stored history keeps
+              only per-sample counts, not which clients were affected.
+            </p>
+          )}
           <div className="px-3 pb-4">
             <SLESankeyFlow
               sle={selected}
