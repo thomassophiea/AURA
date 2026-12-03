@@ -32,7 +32,13 @@
  * null metric is skipped rather than written as zero.
  */
 
-import { GatewayEvidence, signal, rtt, isScorableClientRow } from '../../cortex/gatewayEvidence.js';
+import {
+  GatewayEvidence,
+  signal,
+  rtt,
+  isScorableClientRow,
+  deriveSnrFromRadios,
+} from '../../cortex/gatewayEvidence.js';
 import { dedupeByMac } from '../../cortex/clientResolver.js';
 import { pseudonymize } from '../credentialCrypto.js';
 import { METRIC_FAMILIES } from '../metricRegistry.js';
@@ -129,36 +135,57 @@ export async function collectClients({
   // MuTable is a flex table, and the flex subsystem fails as a UNIT at the
   // Gateway's 31 s internal timeout when it is down. Re-asking every tick spent
   // 31 s of Gateway time per minute for zero rows, so a failure cools the read
-  // down. A cooled-down tick is a skip, not a source failure.
+  // down. On 11.01 the flex report paths are gone altogether (404).
+  //
+  // Either way the per-site stations read still answers in a tenth of a
+  // second, so a flex failure falls back to it instead of failing the source.
+  // Failing the source was not harmless: a client-family failure puts the
+  // whole source in backoff, which then skipped the core and reports ticks
+  // too (observed on Integration 2026-12-03).
   const breakerKey = `${source.id}:client:flex`;
-  if (breaker?.isOpen(breakerKey, now.getTime())) {
-    return {
-      samples: [],
-      partialFailures: [],
-      cursorAdvances: [],
-      notes: ['client telemetry (flex MuTable) cooling down after a Gateway failure; skipped'],
-      endpointsTried: [],
-      fatal: null,
-    };
-  }
-
   // Flex legitimately runs long; aborting early discards work the Gateway has
   // already done and then repeats it next tick.
   const reportTimeoutMs = (config.reportTimeoutSeconds ?? 45) * 1000;
   const patientSession = { get: (path, opts = {}) => session.get(path, { timeoutMs: reportTimeoutMs, ...opts }) };
   const evidence = evidenceFn ? evidenceFn(session) : new GatewayEvidence(patientSession);
-  const read = await evidence.clients();
-  if (read.ok) breaker?.recordSuccess(breakerKey);
-  else breaker?.recordFailure(breakerKey, now.getTime());
-  if (!read.ok) {
-    return {
-      samples: [],
-      partialFailures: [],
-      cursorAdvances: [],
-      notes: [],
-      endpointsTried: ['flex(MuTable)'],
-      fatal: { errorClass: 'upstream', summary: read.error ?? 'MuTable read failed', status: null },
-    };
+
+  let read;
+  let flexError = null;
+  if (breaker?.isOpen(breakerKey, now.getTime())) {
+    flexError = 'flex MuTable cooling down after a Gateway failure';
+  } else {
+    read = await evidence.clients();
+    if (read.ok) breaker?.recordSuccess(breakerKey);
+    else {
+      breaker?.recordFailure(breakerKey, now.getTime());
+      flexError = read.error ?? 'MuTable read failed';
+    }
+  }
+
+  let endpointsTried = ['flex(MuTable)'];
+  if (flexError) {
+    const fallback = await stationsFallback(evidence, session);
+    if (!fallback.ok) {
+      return {
+        samples: [],
+        partialFailures: [],
+        cursorAdvances: [],
+        notes: [],
+        endpointsTried: ['flex(MuTable)', 'stations'],
+        fatal: {
+          errorClass: 'upstream',
+          // The flex error leads: it describes the primary fault.
+          summary: fallback.error ? `${flexError}; stations fallback: ${fallback.error}` : flexError,
+          status: null,
+        },
+      };
+    }
+    read = fallback;
+    endpointsTried = [fallback.via ?? 'stations'];
+    notes.push(
+      `flex MuTable unavailable (${flexError}); stored from ${fallback.via ?? 'stations'} — ` +
+        `SNR derived for ${fallback.derived} client(s) (RSS − radio noise floor); RFQI and RTT not available`
+    );
   }
 
   const samples = [];
@@ -276,7 +303,26 @@ export async function collectClients({
     partialFailures: [],
     cursorAdvances: [],
     notes,
-    endpointsTried: ['flex(MuTable)'],
+    endpointsTried,
     fatal: null,
   };
+}
+
+/**
+ * Client rows from the per-site stations read, shaped like MuTable rows.
+ *
+ * `stations()` maps field names to the flex spellings but names the site
+ * `SiteId`; this collector reads `SiteUUID`. SNR is joined from the serving
+ * radio's measured noise floor (`deriveSnrFromRadios`), so a row is scorable
+ * only when both RSS and that floor were measured. Nothing is defaulted.
+ */
+async function stationsFallback(evidence, session) {
+  if (typeof evidence?.stations !== 'function') return { ok: false, error: 'no stations reader' };
+  const st = await evidence.stations().catch((err) => ({ ok: false, error: err.message }));
+  if (!st.ok) return { ok: false, error: st.error ?? 'stations read failed' };
+  const rows = st.rows.map((r) => ({ ...r, SiteUUID: r.SiteUUID ?? r.SiteId ?? null }));
+  const aps = await session.get('/v1/aps/query').catch(() => ({ ok: false }));
+  const apRows = Array.isArray(aps?.data) ? aps.data : Array.isArray(aps?.data?.aps) ? aps.data.aps : [];
+  const { rows: withSnr, derived } = aps?.ok ? deriveSnrFromRadios(rows, apRows) : { rows, derived: 0 };
+  return { ok: true, rows: withSnr, derived, via: st.via ?? '/v1/stations' };
 }

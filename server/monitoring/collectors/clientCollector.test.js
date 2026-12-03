@@ -173,6 +173,75 @@ describe('clientCollector', () => {
     expect(result.fatal.summary).toMatch(/timeout/);
   });
 
+  it('falls back to stations when flex fails, deriving SNR from the radio noise floor', async () => {
+    const stationRow = {
+      MAC: 'AA:BB:CC:DD:EE:09',
+      IP: '10.0.0.9',
+      Rss: -60,
+      RadioID: 2,
+      ApSerial: 'CV012408S-C0102',
+      SiteId: 'site-uuid-9',
+      LastUpdate: 1_757_000_000,
+    };
+    const result = await collectClients({
+      session: {
+        get: async (path) =>
+          path === '/v1/aps/query'
+            ? { ok: true, data: [{ serialNumber: 'CV012408S-C0102', radios: [{ radioIndex: 2, noise: -95 }] }] }
+            : { ok: false, status: 404 },
+      },
+      source,
+      config: baseConfig,
+      now: new Date('2026-12-03T18:00:00Z'),
+      evidenceFn: () => ({
+        clients: async () => ({ ok: false, rows: [], error: 'HTTP 404' }),
+        stations: async () => ({ ok: true, rows: [stationRow], via: '/v3/sites/{id}/stations' }),
+      }),
+    });
+    expect(result.fatal).toBeNull();
+    const byName = Object.fromEntries(result.samples.map((x) => [x.metricName, x]));
+    expect(byName.rss.numericValue).toBe(-60);
+    expect(byName.snr.numericValue).toBe(35);
+    expect(byName.rss.siteId).toBe('site-uuid-9');
+    expect(byName.rfqi).toBeUndefined();
+    expect(result.endpointsTried).toEqual(['/v3/sites/{id}/stations']);
+    expect(result.notes.join(' ')).toMatch(/stations/);
+  });
+
+  it('uses the stations fallback while flex is cooling down instead of skipping', async () => {
+    const breaker = { isOpen: () => true, recordSuccess() {}, recordFailure() {} };
+    let flexCalls = 0;
+    const result = await collectClients({
+      session: { get: async () => ({ ok: true, data: [] }) },
+      source,
+      config: baseConfig,
+      now: new Date('2026-12-03T18:00:00Z'),
+      breaker,
+      evidenceFn: () => ({
+        clients: async () => { flexCalls += 1; return { ok: true, rows: [] }; },
+        stations: async () => ({ ok: true, rows: [], via: '/v3/sites/{id}/stations' }),
+      }),
+    });
+    expect(flexCalls).toBe(0);
+    expect(result.fatal).toBeNull();
+    expect(result.endpointsTried).toEqual(['/v3/sites/{id}/stations']);
+  });
+
+  it('is fatal only when both flex and the stations fallback fail', async () => {
+    const result = await collectClients({
+      session: { get: async () => ({ ok: false }) },
+      source,
+      config: baseConfig,
+      now: new Date(),
+      evidenceFn: () => ({
+        clients: async () => ({ ok: false, rows: [], error: 'HTTP 404' }),
+        stations: async () => ({ ok: false, rows: [], error: 'HTTP 500' }),
+      }),
+    });
+    expect(result.fatal).toMatchObject({ errorClass: 'upstream' });
+    expect(result.fatal.summary).toMatch(/404.*stations fallback: HTTP 500/);
+  });
+
   it('caps very large tables, keeps the worst signal, and says how many it dropped', async () => {
     const rows = [];
     for (let i = 0; i < 600; i += 1) {

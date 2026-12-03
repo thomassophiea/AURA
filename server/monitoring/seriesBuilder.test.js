@@ -84,6 +84,22 @@ describe('detectGaps', () => {
     expect(detectGaps(points, { expectedIntervalSeconds: 60 }).length).toBeGreaterThan(0);
   });
 
+  it('does not flag coarser buckets as gaps when resolution changes along the series', () => {
+    // 3-hour buckets, then 40-minute, then 2-minute: how stored report history
+    // looks after D_14d, D_3d and D_3h windows are merged.
+    const mins = [0, 180, 360, 540, 720, 760, 800, 840, 880, 920, 922, 924, 926, 928, 930];
+    const points = mins.map((m) => ({ observedAt: minutesAgo(1000 - m) }));
+    expect(detectGaps(points)).toEqual([]);
+  });
+
+  it('still finds an outage inside a fine-grained stretch of a mixed series', () => {
+    const mins = [0, 180, 360, 540, 542, 544, 546, 600, 602, 604, 606];
+    const points = mins.map((m) => ({ observedAt: minutesAgo(1000 - m) }));
+    const gaps = detectGaps(points);
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0].durationSeconds).toBe(54 * 60);
+  });
+
   it('returns nothing for fewer than two points', () => {
     expect(detectGaps([])).toEqual([]);
     expect(detectGaps([{ observedAt: NOW }])).toEqual([]);

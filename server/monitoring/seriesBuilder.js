@@ -48,35 +48,55 @@ function seriesKey(point) {
  *
  * `expectedIntervalSeconds` is the cadence we believe the series has; a jump of
  * more than `gapFactor` times that is reported as a gap. Without an expected
- * interval, the median observed spacing is used, which adapts to whatever
- * resolution the controller actually returned.
+ * interval, each jump is judged against the spacing of its neighbours, which
+ * adapts to whatever resolution the Gateway returned for that stretch.
  */
 export function detectGaps(points, { expectedIntervalSeconds = null, gapFactor = 2.5 } = {}) {
   if (!Array.isArray(points) || points.length < 2) return [];
 
   const times = points.map((p) => new Date(p.observedAt).getTime()).sort((a, b) => a - b);
 
-  let interval = expectedIntervalSeconds ? expectedIntervalSeconds * 1000 : null;
-  if (!interval) {
-    const deltas = [];
-    for (let i = 1; i < times.length; i += 1) deltas.push(times[i] - times[i - 1]);
-    deltas.sort((a, b) => a - b);
-    // 25th percentile, not the median: after a long outage more than half the
-    // intervals can be gaps, and a median would then treat the outage itself as
-    // the normal cadence and report no gap at all.
-    interval = deltas[Math.floor(deltas.length * 0.25)];
-  }
-  if (!interval || !Number.isFinite(interval) || interval <= 0) return [];
+  const deltas = [];
+  for (let i = 1; i < times.length; i += 1) deltas.push(times[i] - times[i - 1]);
 
-  const threshold = interval * gapFactor;
+  // A declared cadence is authoritative.
+  if (expectedIntervalSeconds) {
+    return collectGaps(times, deltas, () => expectedIntervalSeconds * 1000 * gapFactor);
+  }
+
+  // Otherwise the cadence is judged LOCALLY, from the neighbouring intervals.
+  // One global figure cannot serve a series whose resolution changes along it,
+  // and stored report history does exactly that: the Gateway serves the last
+  // 3 h in 2-minute buckets, the last 3 days in 40-minute buckets and 14 days in
+  // 3-hour buckets. A global cadence of 2 minutes flagged every older bucket as
+  // a gap. Each side's cadence is the median of up to three intervals on that
+  // side, never including the interval being judged (so an outage cannot vouch
+  // for itself), and the coarser side wins, so the last bucket before a change
+  // in resolution is not mistaken for missing data.
+  const WINDOW = 3;
+  const median = (arr) => {
+    if (!arr.length) return null;
+    const sorted = [...arr].sort((a, b) => a - b);
+    return sorted[Math.floor((sorted.length - 1) / 2)]; // lower median
+  };
+  return collectGaps(times, deltas, (i) => {
+    const before = median(deltas.slice(Math.max(0, i - WINDOW), i));
+    const after = median(deltas.slice(i + 1, i + 1 + WINDOW));
+    const cadence = Math.max(before ?? 0, after ?? 0);
+    return cadence > 0 ? cadence * gapFactor : Infinity;
+  });
+}
+
+function collectGaps(times, deltas, thresholdFor) {
   const gaps = [];
-  for (let i = 1; i < times.length; i += 1) {
-    const delta = times[i] - times[i - 1];
-    if (delta > threshold) {
+  for (let i = 0; i < deltas.length; i += 1) {
+    const threshold = thresholdFor(i);
+    if (!(threshold > 0) || !Number.isFinite(deltas[i])) continue;
+    if (deltas[i] > threshold) {
       gaps.push({
-        from: new Date(times[i - 1]).toISOString(),
-        to: new Date(times[i]).toISOString(),
-        durationSeconds: Math.round(delta / 1000),
+        from: new Date(times[i]).toISOString(),
+        to: new Date(times[i + 1]).toISOString(),
+        durationSeconds: Math.round(deltas[i] / 1000),
       });
     }
   }
