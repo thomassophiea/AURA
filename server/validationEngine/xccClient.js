@@ -29,7 +29,98 @@ const insecureAgent = new https.Agent({
  *
  * @returns {Promise<{ ok: boolean, status: number, data: any, errorText: string|null }>}
  */
-export async function requestXcc(
+export async function requestXcc(path, options = {}) {
+  const result = await requestXccRaw(path, options);
+  const method = options.method ?? 'GET';
+  if (method !== 'GET' || result.status !== 404) return result;
+  const translated = translateLegacyReport(path);
+  if (!translated) return result;
+
+  // 11.01 removed GET /v1/report/{entity}/{id}: retry as the PUT that replaced it.
+  const putOptions = { ...options, method: 'PUT', body: translated.body };
+  let put = await requestXccRaw(translated.path, putOptions);
+  if (put.status === 422) {
+    // A widget the 11.01 enum lacks rejects the whole request. The error lists
+    // the enum, so keep only the widgets it accepts and try once more.
+    const allowed = allowedWidgetsFrom(put.errorText);
+    if (allowed) {
+      const widgets = translated.body.widgets.filter((w) => allowed.has(w.id));
+      if (widgets.length > 0 && widgets.length < translated.body.widgets.length) {
+        put = await requestXccRaw(translated.path, {
+          ...putOptions,
+          body: { ...translated.body, widgets },
+        });
+      }
+    }
+  }
+  return put;
+}
+
+/**
+ * Default widgets when a legacy caller named none (the PUT requires a list).
+ * Only ids the 11.01 enum accepts.
+ */
+const DEFAULT_REPORT_WIDGETS = {
+  aps: [
+    'throughputReport',
+    'countOfUniqueUsersReport',
+    'baseliningAPRss',
+    'apPowerConsumptionTimeseries',
+    'channelUtilization5',
+    'channelUtilization2_4',
+    'noisePerRadio',
+  ],
+  sites: ['ulDlUsageTimeseries', 'ulDlThroughputTimeseries', 'uniqueClientsTotalScorecard', 'uniqueClientsPeakScorecard'],
+  stations: ['throughputReport', 'rfQuality'],
+  services: ['ulDlUsageTimeseries', 'ulDlThroughputTimeseries'],
+  roles: ['ulDlUsageTimeseries', 'ulDlThroughputTimeseries'],
+};
+
+/** Legacy duration token → the 11.01 enum (smallest window that covers it). */
+export function toReportDurationEnum(token) {
+  const t = String(token ?? '3H').toUpperCase();
+  const hours = { '15M': 0.25, '30M': 0.5, '1H': 1, '3H': 3, '12H': 12, '24H': 24, '1D': 24, '3D': 72, '7D': 168, '14D': 336, '30D': 720 }[t];
+  if (hours === undefined || hours <= 3) return 'D_3h';
+  if (hours <= 72) return 'D_3d';
+  return 'D_14d';
+}
+
+/**
+ * `/v1/report/{aps|sites|stations|services|roles}/{id}?…` → the 11.01
+ * `PUT /v1/{entity}/{id}/report` with a JSON body. Null for any other path
+ * (smartrf, flex, qoe and the collection-level reports are not translated).
+ */
+export function translateLegacyReport(path) {
+  const match = /^\/v1\/report\/(aps|sites|stations|services|roles)\/([^/?]+)(?:\?(.*))?$/.exec(path);
+  if (!match) return null;
+  const [, entity, id, query = ''] = match;
+  if (id === 'qoe' || id === 'flex') return null;
+  const params = new URLSearchParams(query);
+  const requested = (params.get('widgetList') ?? '')
+    .split(',')
+    .map((w) => w.trim())
+    .filter(Boolean);
+  const widgetSpecs = requested.length > 0 ? requested : DEFAULT_REPORT_WIDGETS[entity];
+  const widgets = widgetSpecs
+    .filter((w) => w.split('|')[0] !== 'apQoE')
+    .map((w) => {
+      const [widgetId, filter] = w.split('|');
+      return filter && filter !== 'lg'
+        ? { id: widgetId, filters: [filter.toLowerCase() === 'all' ? 'All' : `Filter_${filter}`] }
+        : { id: widgetId };
+    });
+  return {
+    path: `/v1/${entity}/${id}/report`,
+    body: { widgets, duration: toReportDurationEnum(params.get('duration')) },
+  };
+}
+
+function allowedWidgetsFrom(errorText) {
+  const match = /ReportWidgetId[\s\S]*?Enum instance names: \[([^\]]+)\]/.exec(errorText ?? '');
+  return match ? new Set(match[1].split(',').map((w) => w.trim())) : null;
+}
+
+async function requestXccRaw(
   path,
   { authToken, controllerUrl, fetchFn, method = 'GET', body = null, timeoutMs = null, agent = null } = {}
 ) {

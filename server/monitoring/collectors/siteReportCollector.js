@@ -13,6 +13,7 @@
 import { normalizeReportResponse } from '../normalizers/reportNormalizer.js';
 import { METRIC_FAMILIES } from '../metricRegistry.js';
 import { planCollectionWindow } from '../backfill.js';
+import { choosePutReportWindow } from './apReportCollector.js';
 import { normalizeSiteList, extractRows } from './sleCollector.js';
 
 export const COLLECTOR_NAME = 'site_report';
@@ -25,6 +26,26 @@ const WIDGETS = [
   'totalTrafficScorecard',
   'averageThroughputScorecard',
 ];
+
+/**
+ * 11.01: `PUT /v1/sites/{id}/report` answers in ~0.25 s while the venue GET
+ * 500s after 31 s. Its widget enum lacks totalTrafficScorecard and
+ * averageThroughputScorecard (422), so only these are sent. Verified 2026-12-03.
+ */
+const PUT_WIDGETS = WIDGETS.filter(
+  (id) => id !== 'totalTrafficScorecard' && id !== 'averageThroughputScorecard'
+);
+
+export function buildSiteReportBody(durationToken) {
+  return { widgets: PUT_WIDGETS.map((id) => ({ id })), duration: durationToken };
+}
+
+/** Which report API each source speaks for sites, learned on first use. */
+const siteReportApiStyle = new Map();
+
+export function resetSiteReportApiStyle() {
+  siteReportApiStyle.clear();
+}
 
 export function buildVenueEndpoint(siteId, duration, resolution) {
   const widgetList = encodeURIComponent(WIDGETS.join(','));
@@ -127,9 +148,35 @@ export async function collectSiteReports({
       retentionDays: config.retentionDays,
     });
 
-    const endpoint = buildVenueEndpoint(site.id, plan.duration, plan.resolution);
-    const response = await session.get(endpoint, { timeoutMs: reportTimeoutMs });
-    endpointsTried += 1;
+    let response = null;
+    let bucketSeconds = plan.resolution * 60;
+    let usedPut = false;
+    if (siteReportApiStyle.get(source.id) !== 'legacy' && typeof session.write === 'function') {
+      const cursorAt = cursor?.lastObservedAt ? new Date(cursor.lastObservedAt) : null;
+      const window = choosePutReportWindow(cursorAt, now, config.retentionDays);
+      response = await session.write(`/v1/sites/${encodeURIComponent(site.id)}/report`, {
+        method: 'PUT',
+        body: buildSiteReportBody(window.token),
+        timeoutMs: reportTimeoutMs,
+      });
+      endpointsTried += 1;
+      bucketSeconds = window.bucketMinutes * 60;
+      usedPut = true;
+      if (response.status === 404 || response.status === 405) {
+        siteReportApiStyle.set(source.id, 'legacy');
+        response = null;
+        usedPut = false;
+        bucketSeconds = plan.resolution * 60;
+      } else if (response.ok) {
+        siteReportApiStyle.set(source.id, 'put');
+      }
+    }
+
+    if (response === null) {
+      const endpoint = buildVenueEndpoint(site.id, plan.duration, plan.resolution);
+      response = await session.get(endpoint, { timeoutMs: reportTimeoutMs });
+      endpointsTried += 1;
+    }
 
     if (!response.ok) {
       breaker?.recordFailure(scopeKey, now.getTime());
@@ -150,12 +197,14 @@ export async function collectSiteReports({
       siteId: site.id,
       collectedAt: now,
       retentionDays: config.retentionDays,
-      bucketSeconds: plan.resolution * 60,
+      bucketSeconds,
     });
 
-    samples.push(...siteSamples);
+    const retentionCutoff = now.getTime() - config.retentionDays * 86_400_000;
+    const keptSiteSamples = siteSamples.filter((x) => x.observedAt.getTime() >= retentionCutoff);
+    samples.push(...keptSiteSamples);
 
-    const latest = latestObservedAt(siteSamples);
+    const latest = latestObservedAt(keptSiteSamples);
     if (latest) {
       cursorAdvances.push({
         metricFamily: METRIC_FAMILIES.SITE_REPORT,
@@ -166,7 +215,7 @@ export async function collectSiteReports({
 
     // The window could not reach back to the cursor: the remainder is a real
     // gap and is reported rather than quietly forgotten.
-    if (!plan.fullyCovered && cursor?.lastObservedAt) {
+    if (!usedPut && !plan.fullyCovered && cursor?.lastObservedAt) {
       unrecoverableGaps.push({
         scope: `site:${site.id}`,
         from: cursor.lastObservedAt,
