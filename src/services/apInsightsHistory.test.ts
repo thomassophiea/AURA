@@ -220,11 +220,16 @@ describe('controllerCanServeApReport', () => {
     expect(controllerCanServeApReport('3H')).toBe(true);
   });
 
-  it('rejects the windows that 500 after ~31 seconds', () => {
-    // The default AP Insights window is 24H, which is why the page never loaded.
-    expect(controllerCanServeApReport('24H')).toBe(false);
-    expect(controllerCanServeApReport('3D')).toBe(false);
-    expect(controllerCanServeApReport('7D')).toBe(false);
+  it('accepts every live window up to 14 days (11.01 PUT report API, 2026-12-03)', () => {
+    // 24H/7D map onto the D_3d/D_14d enum and are trimmed back by apiService.
+    expect(controllerCanServeApReport('24H')).toBe(true);
+    expect(controllerCanServeApReport('3D')).toBe(true);
+    expect(controllerCanServeApReport('7D')).toBe(true);
+    expect(controllerCanServeApReport('14D')).toBe(true);
+  });
+
+  it('rejects windows the report enum cannot cover', () => {
+    expect(controllerCanServeApReport('30D')).toBe(false);
   });
 
   it('treats a historical window as never the controller’s to answer', () => {
@@ -233,6 +238,7 @@ describe('controllerCanServeApReport', () => {
 
   it('is case-insensitive, so a lowercase token is not silently sent to the Gateway', () => {
     expect(controllerCanServeApReport('3h')).toBe(true);
-    expect(controllerCanServeApReport('24h')).toBe(false);
+    expect(controllerCanServeApReport('24h')).toBe(true);
+    expect(controllerCanServeApReport('30d')).toBe(false);
   });
 });

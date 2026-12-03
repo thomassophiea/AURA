@@ -1716,8 +1716,76 @@ class ApiService {
   }
 
   /**
+   * Which report API this Gateway speaks, learned on first use.
+   *
+   * 11.01 removed `GET /v1/report/{aps,stations}/{id}?widgetList=…` (404 for
+   * every id) and replaced it with `PUT /v1/{aps,stations}/{id}/report`, a JSON
+   * body `{widgets:[{id, filters?}], duration}` whose duration is the enum
+   * `D_3h | D_3d | D_14d`. Traced from the Gateway's own UI (ReportData factory)
+   * and measured on the lab box 2026-12-03: 0.4 s for all seven AP widgets over
+   * 3 days, same response shape as the old endpoint. 10.x only has the GET form.
+   */
+  private reportApiStyle: 'put' | 'legacy' | null = null;
+
+  private static readonly REPORT_DURATION_ENUM: Record<string, string> = {
+    '3H': 'D_3h',
+    '3D': 'D_3d',
+    '14D': 'D_14d',
+  };
+
+  /** Widgets the legacy API accepted that the 11.01 enum rejects with a 422. */
+  private static readonly PUT_UNSUPPORTED_WIDGETS = new Set(['apQoE']);
+
+  /**
+   * Fetch a per-entity report (AP or station) from whichever report API the
+   * Gateway speaks. `widgets` use the legacy `id|filter` notation.
+   */
+  private async fetchEntityReport(
+    entity: 'aps' | 'stations',
+    id: string,
+    widgets: string[],
+    token: string,
+    resolution: number
+  ): Promise<Response> {
+    const encodedId = encodeURIComponent(id);
+
+    if (this.reportApiStyle !== 'legacy') {
+      const body = {
+        widgets: widgets
+          .filter((w) => !ApiService.PUT_UNSUPPORTED_WIDGETS.has(w.split('|')[0]))
+          .map((w) => {
+            const [widgetId, filter] = w.split('|');
+            return filter && filter !== 'lg'
+              ? { id: widgetId, filters: [filter.toLowerCase() === 'all' ? 'All' : `Filter_${filter}`] }
+              : { id: widgetId };
+          }),
+        duration: ApiService.REPORT_DURATION_ENUM[token] ?? 'D_3h',
+      };
+      const response = await this.makeAuthenticatedRequest(
+        `/v1/${entity}/${encodedId}/report`,
+        { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+        30000
+      );
+      // 404/405 = a pre-11.01 Gateway without the PUT form; anything else is a
+      // real answer (or a real failure) from the new API.
+      if (response.status !== 404 && response.status !== 405) {
+        if (response.ok) this.reportApiStyle = 'put';
+        return response;
+      }
+      this.reportApiStyle = 'legacy';
+    }
+
+    const widgetList = encodeURIComponent(widgets.join(','));
+    return this.makeAuthenticatedRequest(
+      `/v1/report/${entity}/${encodedId}?noCache=${Date.now()}&duration=${token}&resolution=${resolution}&widgetList=${widgetList}`,
+      {},
+      30000
+    );
+  }
+
+  /**
    * Get AP Insights data including throughput, power, clients, channel utilization, etc.
-   * Endpoint: GET /v1/report/aps/{serialNumber}
+   * Endpoint: PUT /v1/aps/{serialNumber}/report (11.01+), GET /v1/report/aps/{serialNumber} (10.x)
    * @param serialNumber AP serial number
    * @param duration Duration string (3H, 24H, 7D, 30D)
    * @param resolution Data resolution in minutes (15 for 3H, 60 for 24H, etc.)
@@ -1727,8 +1795,6 @@ class ApiService {
     duration: string = '3H',
     resolution: number = 15
   ): Promise<APInsightsResponse> {
-    const noCache = Date.now();
-
     // Widget list for default view
     const widgets = [
       'throughputReport|all',
@@ -1741,9 +1807,7 @@ class ApiService {
       'apQoE',
     ];
 
-    const widgetList = encodeURIComponent(widgets.join(','));
     const { token, trimToMs } = this.resolveReportDuration(duration);
-    const endpoint = `/v1/report/aps/${encodeURIComponent(serialNumber)}?noCache=${noCache}&duration=${token}&resolution=${resolution}&widgetList=${widgetList}`;
 
     logger.log('[API] Fetching AP insights:', { serialNumber, duration, token, resolution });
 
@@ -1751,7 +1815,7 @@ class ApiService {
       // Multi-widget reports are the slowest reads the controller serves —
       // the 6s default timeout aborts them on a busy box. 30s matches the
       // other heavy report endpoints in this file.
-      const response = await this.makeAuthenticatedRequest(endpoint, {}, 30000);
+      const response = await this.fetchEntityReport('aps', serialNumber, widgets, token, resolution);
       if (!response.ok) {
         throw new Error(`Failed to fetch AP insights: ${response.status} ${response.statusText}`);
       }
@@ -1767,7 +1831,7 @@ class ApiService {
 
   /**
    * Get Client Insights data including throughput, RF quality, app groups, etc.
-   * Endpoint: GET /v1/report/stations/{macAddress}
+   * Endpoint: PUT /v1/stations/{macAddress}/report (11.01+), GET /v1/report/stations/{macAddress} (10.x)
    * @param macAddress Client MAC address
    * @param duration Duration string (3H, 24H, 7D, 30D)
    * @param resolution Data resolution in minutes (15 for 3H, 60 for 24H, etc.)
@@ -1779,8 +1843,6 @@ class ApiService {
     resolution: number = 15,
     mode: 'default' | 'expert' | 'troubleshoot' | 'all' = 'all'
   ): Promise<ClientInsightsResponse> {
-    const noCache = Date.now();
-
     // Default view widgets
     const defaultWidgets = [
       'throughputReport|all',
@@ -1815,9 +1877,7 @@ class ApiService {
       widgets = Array.from(allWidgets);
     }
 
-    const widgetList = encodeURIComponent(widgets.join(','));
     const { token, trimToMs } = this.resolveReportDuration(duration);
-    const endpoint = `/v1/report/stations/${encodeURIComponent(macAddress)}?noCache=${noCache}&duration=${token}&resolution=${resolution}&widgetList=${widgetList}`;
 
     logger.log('[API] Fetching Client insights:', {
       macAddress,
@@ -1831,7 +1891,7 @@ class ApiService {
       // 'all' mode asks for 11 widgets in one report — far too slow for the 6s
       // default timeout on a busy controller. 30s matches the other heavy
       // report endpoints in this file.
-      const response = await this.makeAuthenticatedRequest(endpoint, {}, 30000);
+      const response = await this.fetchEntityReport('stations', macAddress, widgets, token, resolution);
       if (!response.ok) {
         throw new Error(
           `Failed to fetch Client insights: ${response.status} ${response.statusText}`
@@ -3996,7 +4056,7 @@ class ApiService {
   /**
    * Fetch combined station events including AP events and RRM (SmartRF) events
    * This provides event correlation data for the Roaming Trail view
-   * Endpoint: GET /v1/report/stations/{macAddress}?widgetList=muEvent
+   * Endpoint: PUT /v1/stations/{macAddress}/report (11.01+), GET /v1/report/stations/{macAddress} (10.x)?widgetList=muEvent
    */
   async fetchStationEventsWithCorrelation(
     macAddress: string,

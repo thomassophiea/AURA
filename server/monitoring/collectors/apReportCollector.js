@@ -1,7 +1,8 @@
 /**
  * Per-AP report collector.
  *
- * `/v1/report/aps/{serial}` is the richest source AURA has — throughput, unique
+ * The per-AP report (`PUT /v1/aps/{serial}/report` on 11.01,
+ * `GET /v1/report/aps/{serial}` on 10.x) is the richest source AURA has — throughput, unique
  * clients, RSS baselines, power (in mW), channel utilization, noise — and it is
  * also by far the largest volume driver: roughly 18 series per AP. It is
  * therefore OFF by default (MONITORING_AP_REPORTS_ENABLED) and collected at a
@@ -25,6 +26,42 @@ const WIDGETS = [
   'channelUtilization2_4',
   'noisePerRadio',
 ];
+
+/**
+ * The 11.01 report API: `PUT /v1/aps/{serial}/report` with a JSON body. The old
+ * `GET /v1/report/aps/{serial}` 404s on 11.01 for every AP, which is why no
+ * `ap_report` sample was stored for over a week before 2026-12-03. Measured on
+ * the lab Gateway: 0.4 s for all seven widgets, same response shape, and the
+ * duration is the enum below with the Gateway's own bucket size.
+ */
+export const PUT_REPORT_WINDOWS = Object.freeze([
+  { token: 'D_3h', hours: 3, bucketMinutes: 2 },
+  { token: 'D_3d', hours: 72, bucketMinutes: 40 },
+  { token: 'D_14d', hours: 336, bucketMinutes: 180 },
+]);
+
+/** Smallest 11.01 window that covers the gap since the cursor (all of retention on first contact). */
+export function choosePutReportWindow(cursor, now, retentionDays) {
+  const retentionHours = retentionDays * 24;
+  const gapHours = cursor
+    ? Math.min(Math.max(0, (now.getTime() - cursor.getTime()) / 3_600_000), retentionHours)
+    : retentionHours;
+  return (
+    PUT_REPORT_WINDOWS.find((w) => w.hours >= gapHours) ??
+    PUT_REPORT_WINDOWS[PUT_REPORT_WINDOWS.length - 1]
+  );
+}
+
+export function buildApReportBody(durationToken) {
+  return { widgets: WIDGETS.map((id) => ({ id })), duration: durationToken };
+}
+
+/** Which report API each source speaks, learned on first use. */
+const reportApiStyle = new Map();
+
+export function resetReportApiStyle() {
+  reportApiStyle.clear();
+}
 
 export function buildApReportEndpoint(serial, duration, resolution) {
   const widgetList = encodeURIComponent(WIDGETS.join(','));
@@ -130,18 +167,43 @@ export async function collectApReports({
     }
 
     const cursor = getCursor ? await getCursor(METRIC_FAMILIES.AP_REPORT, ap.serial) : null;
-    const plan = planCollectionWindow({
-      cursor: cursor?.lastObservedAt ?? null,
-      now,
-      capabilities: source.capabilities,
-      retentionDays: config.retentionDays,
-    });
+    const cursorAt = cursor?.lastObservedAt ? new Date(cursor.lastObservedAt) : null;
 
-    const response = await session.get(
-      buildApReportEndpoint(ap.serial, plan.duration, plan.resolution),
-      { timeoutMs: reportTimeoutMs }
-    );
-    endpointsTried += 1;
+    let response = null;
+    let bucketSeconds = null;
+
+    if (reportApiStyle.get(source.id) !== 'legacy') {
+      const window = choosePutReportWindow(cursorAt, now, config.retentionDays);
+      response = await session.write(`/v1/aps/${encodeURIComponent(ap.serial)}/report`, {
+        method: 'PUT',
+        body: buildApReportBody(window.token),
+        timeoutMs: reportTimeoutMs,
+      });
+      endpointsTried += 1;
+      bucketSeconds = window.bucketMinutes * 60;
+      if (response.status === 404 || response.status === 405) {
+        // Pre-11.01 Gateway: no PUT form. Remember, and use the GET below.
+        reportApiStyle.set(source.id, 'legacy');
+        response = null;
+      } else if (response.ok) {
+        reportApiStyle.set(source.id, 'put');
+      }
+    }
+
+    if (response === null) {
+      const plan = planCollectionWindow({
+        cursor: cursor?.lastObservedAt ?? null,
+        now,
+        capabilities: source.capabilities,
+        retentionDays: config.retentionDays,
+      });
+      response = await session.get(
+        buildApReportEndpoint(ap.serial, plan.duration, plan.resolution),
+        { timeoutMs: reportTimeoutMs }
+      );
+      endpointsTried += 1;
+      bucketSeconds = plan.resolution * 60;
+    }
 
     if (!response.ok) {
       breaker?.recordFailure(scopeKey, now.getTime());
@@ -163,12 +225,15 @@ export async function collectApReports({
       deviceExternalId: ap.serial,
       collectedAt: now,
       retentionDays: config.retentionDays,
-      bucketSeconds: plan.resolution * 60,
+      bucketSeconds,
     });
 
-    samples.push(...apSamples);
+    // D_14d reaches past retention; never store what cleanup would delete next.
+    const retentionCutoff = now.getTime() - config.retentionDays * 86_400_000;
+    const keptSamples = apSamples.filter((sample) => sample.observedAt.getTime() >= retentionCutoff);
+    samples.push(...keptSamples);
 
-    const latest = latestObservedAt(apSamples);
+    const latest = latestObservedAt(keptSamples);
     if (latest) {
       cursorAdvances.push({
         metricFamily: METRIC_FAMILIES.AP_REPORT,

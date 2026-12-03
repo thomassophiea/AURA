@@ -4,6 +4,10 @@
  * tests pin the fetch layer's contract: requested windows map onto that enum,
  * and responses are trimmed back to the window actually asked for, so charts
  * never show more than their label claims.
+ *
+ * 11.01 (2026-12-03): the same enum is spelled D_3h / D_3d / D_14d and sent as
+ * the JSON body of `PUT /v1/{aps,stations}/{id}/report`; the old GET 404s. A
+ * 10.x Gateway answers the PUT with 404, and the GET form is used instead.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -43,7 +47,15 @@ function mockResponse(now: number) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  (apiService as unknown as { reportApiStyle: string | null }).reportApiStyle = null;
 });
+
+/** The duration sent by a PUT call (11.01 form). */
+function putDuration(call: unknown[]): string {
+  const init = call[1] as RequestInit;
+  expect(init.method).toBe('PUT');
+  return JSON.parse(init.body as string).duration;
+}
 
 describe('report duration mapping', () => {
   it('asks for 3D when the window is 24H, and trims back to 24 hours', async () => {
@@ -54,9 +66,8 @@ describe('report duration mapping', () => {
 
     const data = await apiService.getClientInsights('AA:BB:CC:DD:EE:FF', '24H', 15, 'default');
 
-    const endpoint = spy.mock.calls[0][0] as string;
-    expect(endpoint).toContain('duration=3D');
-    expect(endpoint).not.toContain('duration=24H');
+    expect(spy.mock.calls[0][0]).toBe('/v1/stations/AA%3ABB%3ACC%3ADD%3AEE%3AFF/report');
+    expect(putDuration(spy.mock.calls[0])).toBe('D_3d');
 
     const values = data.throughputReport![0].statistics[0].values!;
     expect(values).toHaveLength(1);
@@ -73,7 +84,7 @@ describe('report duration mapping', () => {
 
     const data = await apiService.getClientInsights('AA:BB:CC:DD:EE:FF', '3H', 15, 'default');
 
-    expect(spy.mock.calls[0][0]).toContain('duration=3H');
+    expect(putDuration(spy.mock.calls[0])).toBe('D_3h');
     // No trim requested — the 2-day-old point survives.
     expect(data.throughputReport![0].statistics[0].values).toHaveLength(2);
   });
@@ -86,7 +97,8 @@ describe('report duration mapping', () => {
 
     const data = await apiService.getAccessPointInsights('SERIAL-1', '1H', 15);
 
-    expect(spy.mock.calls[0][0]).toContain('duration=3H');
+    expect(spy.mock.calls[0][0]).toBe('/v1/aps/SERIAL-1/report');
+    expect(putDuration(spy.mock.calls[0])).toBe('D_3h');
     const values = data.throughputReport![0].statistics[0].values!;
     // now-1h is exactly on the cutoff boundary; only it survives.
     expect(values.every((v: { timestamp: number }) => v.timestamp >= now - HOUR)).toBe(true);
@@ -99,6 +111,34 @@ describe('report duration mapping', () => {
 
     await apiService.getClientInsights('AA:BB:CC:DD:EE:FF', '7D', 15, 'default');
 
-    expect(spy.mock.calls[0][0]).toContain('duration=14D');
+    expect(putDuration(spy.mock.calls[0])).toBe('D_14d');
+  });
+
+  it('sends widget filters in the 11.01 body and drops apQoE, which 11.01 rejects', async () => {
+    const spy = vi
+      .spyOn(apiService, 'makeAuthenticatedRequest')
+      .mockResolvedValue(mockResponse(Date.now()));
+
+    await apiService.getAccessPointInsights('SERIAL-1', '3H', 15);
+
+    const body = JSON.parse((spy.mock.calls[0][1] as RequestInit).body as string);
+    expect(body.widgets).toContainEqual({ id: 'throughputReport', filters: ['All'] });
+    expect(body.widgets).toContainEqual({ id: 'baseliningAPRss' });
+    expect(body.widgets.map((w: { id: string }) => w.id)).not.toContain('apQoE');
+  });
+
+  it('falls back to the legacy GET on a pre-11.01 Gateway, and remembers it', async () => {
+    const now = Date.now();
+    const spy = vi
+      .spyOn(apiService, 'makeAuthenticatedRequest')
+      .mockResolvedValueOnce({ ok: false, status: 404 } as Response)
+      .mockResolvedValue(mockResponse(now));
+
+    await apiService.getAccessPointInsights('SERIAL-1', '24H', 60);
+    expect(spy.mock.calls[1][0]).toMatch(/^\/v1\/report\/aps\/SERIAL-1\?.*duration=3D/);
+
+    await apiService.getAccessPointInsights('SERIAL-1', '7D', 60);
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(spy.mock.calls[2][0]).toContain('duration=14D');
   });
 });

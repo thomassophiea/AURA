@@ -2,22 +2,17 @@
  * AP Insights data for whatever window is selected, from whichever source can
  * actually answer for it.
  *
- *   live window ≤ 3H  → the controller's `/v1/report/aps/{serial}` (as before)
- *   live window > 3H  → AURA's persisted `ap_report` history: the Gateway
- *                       cannot serve those windows at all (see
- *                       `controllerCanServeApReport`)
- *   past calendar day → the same persisted history, rebuilt into the controller's
- *                       response shape by `apInsightsHistory`
+ *   live window ≤ 14D → the Gateway (`PUT /v1/aps/{serial}/report` on 11.01,
+ *                       `GET /v1/report/aps/{serial}` on 10.x), trimmed to the
+ *                       window by `apiService`
+ *   past calendar day → AURA's persisted `ap_report` history, rebuilt into the
+ *                       controller's response shape by `apInsightsHistory`
+ *   Gateway failure   → the same persisted history, when it holds the window
  *
  * The routing exists because the controller's report API takes a *duration back
  * from now*: it cannot be asked about a finished day at all. Rather than showing
  * the last 3 hours under yesterday's date, a historical window is served from
  * PostgreSQL — which also means it needs no controller connection.
- *
- * The >3H case was added after the default 24-hour view was found to fail every
- * time: the Gateway spends ~31 seconds on such a request and then 500s. Asking
- * it and waiting for that is strictly worse than reading the history we already
- * have, so the ceiling is checked before the call rather than discovered by it.
  *
  * Both branches return an `APInsightsResponse`, so every chart downstream is
  * unchanged and there is only one rendering path to keep correct.
