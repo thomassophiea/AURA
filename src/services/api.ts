@@ -1741,13 +1741,18 @@ class ApiService {
    * Gateway speaks. `widgets` use the legacy `id|filter` notation.
    */
   private async fetchEntityReport(
-    entity: 'aps' | 'stations',
-    id: string,
+    entity: 'aps' | 'stations' | 'sites',
+    id: string | null,
     widgets: string[],
     token: string,
-    resolution: number
+    resolution: number,
+    timeoutMs: number = 30000
   ): Promise<Response> {
-    const encodedId = encodeURIComponent(id);
+    // `id === null` is the org-wide site report: PUT /v3/sites/report on 11.01
+    // (there is no /v1 form), GET /v1/report/sites before it.
+    const encodedId = id === null ? null : encodeURIComponent(id);
+    const putPath = encodedId === null ? `/v3/${entity}/report` : `/v1/${entity}/${encodedId}/report`;
+    const legacyPath = encodedId === null ? `/v1/report/${entity}` : `/v1/report/${entity}/${encodedId}`;
 
     if (this.reportApiStyle !== 'legacy') {
       const body = {
@@ -1762,9 +1767,9 @@ class ApiService {
         duration: ApiService.REPORT_DURATION_ENUM[token] ?? 'D_3h',
       };
       const response = await this.makeAuthenticatedRequest(
-        `/v1/${entity}/${encodedId}/report`,
+        putPath,
         { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
-        30000
+        timeoutMs
       );
       // 404/405 = a pre-11.01 Gateway without the PUT form; anything else is a
       // real answer (or a real failure) from the new API.
@@ -1777,9 +1782,9 @@ class ApiService {
 
     const widgetList = encodeURIComponent(widgets.join(','));
     return this.makeAuthenticatedRequest(
-      `/v1/report/${entity}/${encodedId}?noCache=${Date.now()}&duration=${token}&resolution=${resolution}&widgetList=${widgetList}`,
+      `${legacyPath}?noCache=${Date.now()}&duration=${token}&resolution=${resolution}&widgetList=${widgetList}`,
       {},
-      30000
+      timeoutMs
     );
   }
 
@@ -3692,7 +3697,7 @@ class ApiService {
 
   /**
    * Fetch widget data from Extreme Platform ONE
-   * Discovered from HAR file analysis - uses /v1/report/sites endpoint
+   * Endpoint: PUT /v1/sites/{siteId}/report (11.01+), GET /v1/report/sites/{siteId} (10.x)
    *
    * @param siteId - Site ID to fetch data for
    * @param widgetIds - Array of widget IDs to fetch (e.g., ['rfQuality', 'topAppGroupsByThroughputReport'])
@@ -3707,23 +3712,22 @@ class ApiService {
     resolution: number = 15
   ): Promise<any> {
     try {
-      // Build widgetList parameter - format: widget1|all,widget2|all
-      const widgetList = widgetIds.map((id) => `${id}|all`).join(',');
-
-      // Add cache busting timestamp
-      const noCache = Date.now();
-
-      const endpoint =
-        `/v1/report/sites/${encodeURIComponent(siteId)}?` +
-        `noCache=${noCache}&` +
-        `duration=${duration}&` +
-        `resolution=${resolution}&` +
-        `widgetList=${encodeURIComponent(widgetList)}`;
-
+      const { token, trimToMs } = this.resolveReportDuration(duration);
       logger.log(`[API] Fetching widget data: ${widgetIds.join(', ')}`);
-      logger.log(`[API] Endpoint: ${endpoint}`);
-
-      const response = await this.makeAuthenticatedRequest(endpoint, {}, 15000);
+      const response = await this.fetchEntityReport(
+        'sites',
+        siteId,
+        widgetIds.map((id) => `${id}|all`),
+        token,
+        resolution,
+        15000
+      );
+      if (response.ok && trimToMs !== null) {
+        const data = await response.json();
+        this.trimReportToWindow(data, Date.now() - trimToMs);
+        logger.log(`[API] ✓ Widget data fetched successfully`);
+        return data;
+      }
 
       if (!response.ok) {
         throw new Error(`Widget data fetch failed: ${response.status}`);
@@ -3784,7 +3788,7 @@ class ApiService {
   /**
    * Fetch organization-wide application insights
    * Used by the App Insights dashboard to show top/bottom categories
-   * Endpoint: GET /v1/report/sites (without site ID for org-wide data)
+   * Endpoint: PUT /v3/sites/report org-wide or PUT /v1/sites/{id}/report (11.01+); GET /v1/report/sites[/{id}] (10.x)
    *
    * @param duration - Time range (e.g., '1D', '7D', '14D', '30D')
    * @returns Promise with app groups data for usage, client count, and throughput
@@ -3800,16 +3804,19 @@ class ApiService {
         'worstAppGroupsByThroughputReport',
       ].join(',');
 
-      const noCache = Date.now();
-      // Use site-specific endpoint if siteId provided, otherwise org-wide
-      const baseEndpoint = siteId ? `/v1/report/sites/${siteId}` : `/v1/report/sites`;
-      const endpoint = `${baseEndpoint}?noCache=${noCache}&duration=${duration}&resolution=15&widgetList=${encodeURIComponent(widgetList)}`;
-
+      // Distribution widgets: the nearest servable window (3H/3D/14D) is used
+      // as-is; there is no timeseries to trim.
+      const { token } = this.resolveReportDuration(duration);
       logger.log(
         `[API] Fetching app insights data for duration: ${duration}${siteId ? `, site: ${siteId}` : ' (org-wide)'}`
       );
-
-      const response = await this.makeAuthenticatedRequest(endpoint, {}, 30000);
+      const response = await this.fetchEntityReport(
+        'sites',
+        siteId ?? null,
+        widgetList.split(',').map((w) => `${w}|all`),
+        token,
+        15
+      );
 
       if (!response.ok) {
         throw new Error(`App insights fetch failed: ${response.status}`);

@@ -142,3 +142,44 @@ describe('report duration mapping', () => {
     expect(spy.mock.calls[2][0]).toContain('duration=14D');
   });
 });
+
+describe('site reports on 11.01', () => {
+  it('reads org-wide app insights with PUT /v3/sites/report', async () => {
+    const spy = vi
+      .spyOn(apiService as never, 'makeAuthenticatedRequest' as never)
+      .mockResolvedValue(mockResponse(Date.now()) as never);
+    const out = await apiService.getAppInsights('14D');
+    const call = spy.mock.calls[0] as unknown[];
+    expect(call[0]).toBe('/v3/sites/report');
+    expect(putDuration(call)).toBe('D_14d');
+    expect(out.topAppGroupsByThroughputReport).toHaveLength(1);
+  });
+
+  it('reads one site with PUT /v1/sites/{id}/report', async () => {
+    const spy = vi
+      .spyOn(apiService as never, 'makeAuthenticatedRequest' as never)
+      .mockResolvedValue(mockResponse(Date.now()) as never);
+    await apiService.getAppInsights('7D', 'site-1');
+    const call = spy.mock.calls[0] as unknown[];
+    expect(call[0]).toBe('/v1/sites/site-1/report');
+    expect(putDuration(call)).toBe('D_14d');
+  });
+
+  it('trims site widget timeseries to the requested window', async () => {
+    const now = Date.now();
+    vi.spyOn(apiService as never, 'makeAuthenticatedRequest' as never).mockResolvedValue(
+      mockResponse(now) as never
+    );
+    const data = await apiService.fetchWidgetData('site-1', ['throughputReport'], '24H');
+    expect(data.throughputReport[0].statistics[0].values).toHaveLength(1);
+  });
+
+  it('falls back to the legacy org-wide GET on a 10.x Gateway', async () => {
+    const spy = vi
+      .spyOn(apiService as never, 'makeAuthenticatedRequest' as never)
+      .mockResolvedValueOnce({ ok: false, status: 404 } as never)
+      .mockResolvedValue(mockResponse(Date.now()) as never);
+    await apiService.getAppInsights('14D');
+    expect(String((spy.mock.calls[1] as unknown[])[0])).toMatch(/^\/v1\/report\/sites\?/);
+  });
+});
