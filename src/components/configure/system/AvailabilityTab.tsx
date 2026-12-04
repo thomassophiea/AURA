@@ -138,11 +138,11 @@ export function AvailabilityTab() {
       saving={avail.saving || mobility.saving}
       // Save is also validity-gated: an invalid draft cannot be submitted.
       dirty={dirty && valid}
-      ready={form != null && mob != null}
+      ready={form != null && (mob != null || mobility.unsupported)}
       onRefresh={refresh}
       onSave={() => setConfirmOpen(true)}
     >
-      {form && mob && (
+      {form && (mob || mobility.unsupported) && (
         <>
           <Section title="Availability">
             <SwitchField
@@ -194,7 +194,15 @@ export function AvailabilityTab() {
           </Section>
 
           {/* Mobility is only offered on a paired appliance, as the Gateway gates it. */}
-          {on && (
+          {on && mobility.unsupported && (
+            <Section title="Mobility">
+              <p role="status" className="text-sm text-muted-foreground">
+                This Gateway firmware does not expose mobility settings (/platformmanager/v1/mobility answers 404),
+                so there is nothing to configure here.
+              </p>
+            </Section>
+          )}
+          {on && mob && (
             <Section title="Mobility">
               <SwitchField
                 label="Mobility"

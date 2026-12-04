@@ -43,6 +43,11 @@ export function useResourceCrud<T>(
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The Gateway answered 404 for the collection itself: this firmware does not
+  // expose the resource (11.01 dropped ExtremeLocation, for one). That is not
+  // an empty list and not a transient failure, so it is reported as its own
+  // state, without an error toast on every visit.
+  const [unsupported, setUnsupported] = useState(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -57,14 +62,19 @@ export function useResourceCrud<T>(
     setError(null);
     try {
       const data = await service.list();
-      if (mountedRef.current) setItems(data);
+      if (mountedRef.current) {
+        setItems(data);
+        setUnsupported(false);
+      }
     } catch (err) {
       const message = errorMessage(err);
+      const notExposed = err instanceof ConfigureApiError && err.status === 404;
       if (mountedRef.current) {
         setError(message);
         setItems([]);
+        setUnsupported(notExposed);
       }
-      toast.error(`Failed to load ${resourceLabel}s`, { description: message });
+      if (!notExposed) toast.error(`Failed to load ${resourceLabel}s`, { description: message });
     } finally {
       if (mountedRef.current) setLoading(false);
     }
@@ -114,5 +124,5 @@ export function useResourceCrud<T>(
     [service, resourceLabel, refresh]
   );
 
-  return { items, loading, saving, deleting, error, refresh, save, remove };
+  return { items, loading, saving, deleting, error, unsupported, refresh, save, remove };
 }

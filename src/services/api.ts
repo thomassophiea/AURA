@@ -4472,13 +4472,13 @@ class ApiService {
     }
   }
 
-  // The current controller answers /v3/adsp; /v4/adsp is kept as a fallback
-  // for builds that expose it (EPB-125 endpoint verification).
+  // 11.01 answers /v4/airdefense (what its own UI calls); 10.x answers
+  // /v3/adsp, and /v4/adsp is kept for builds that expose it (EPB-125).
   private adspBasePath: string | null = null;
 
   private async resolveAdspBasePath(): Promise<string> {
     if (this.adspBasePath) return this.adspBasePath;
-    for (const base of ['/v3/adsp', '/v4/adsp']) {
+    for (const base of ['/v4/airdefense', '/v3/adsp', '/v4/adsp']) {
       try {
         const probe = await this.makeAuthenticatedRequest(base, {}, 8000);
         if (probe.status !== 404) {

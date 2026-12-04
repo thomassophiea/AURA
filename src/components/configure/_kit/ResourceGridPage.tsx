@@ -21,6 +21,13 @@ export interface ResourceGridPageProps<T> {
   rows: T[];
   columnDefs: ColDef<T>[];
   loading: boolean;
+  /**
+   * Set when the Gateway does not expose this resource at all (its list
+   * endpoint 404s). Replaces the grid with a statement of that fact and hides
+   * Add/Delete: an empty grid would claim there are no records, which is not
+   * what the Gateway said.
+   */
+  unavailable?: string | null;
   /** Column-state persistence key; stored as `aura.grid-state.configure.<key>`. */
   storageKey: string;
   getRowId: (row: T) => string;
@@ -62,6 +69,7 @@ export function ResourceGridPage<T>({
   rows,
   columnDefs,
   loading,
+  unavailable = null,
   storageKey,
   getRowId,
   getSearchText,
@@ -152,7 +160,7 @@ export function ResourceGridPage<T>({
               Clone
             </Button>
           )}
-          {onDelete && (
+          {onDelete && !unavailable && (
             <Button
               variant="outline"
               size="sm"
@@ -164,7 +172,7 @@ export function ResourceGridPage<T>({
               Delete
             </Button>
           )}
-          {onAdd && (
+          {onAdd && !unavailable && (
             <Button size="sm" onClick={onAdd}>
               <Plus className="mr-1 h-4 w-4" />
               Add
@@ -175,7 +183,11 @@ export function ResourceGridPage<T>({
 
       <Card>
         <CardContent className="p-0">
-          {loading && rows.length === 0 ? (
+          {unavailable ? (
+            <div role="status" className="p-6 text-sm text-muted-foreground">
+              {unavailable}
+            </div>
+          ) : loading && rows.length === 0 ? (
             <div className="space-y-2 p-4">
               <Skeleton className="h-8 w-full" />
               <Skeleton className="h-8 w-full" />

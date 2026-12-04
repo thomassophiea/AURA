@@ -26,6 +26,8 @@ export function useSingleton<T>(service: SingletonService<T>, resourceLabel: str
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** 404 on GET: this Gateway firmware does not expose the document (11.01 has no mobility). */
+  const [unsupported, setUnsupported] = useState(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -40,14 +42,19 @@ export function useSingleton<T>(service: SingletonService<T>, resourceLabel: str
     setError(null);
     try {
       const data = await service.get();
-      if (mountedRef.current) setRecord(data);
+      if (mountedRef.current) {
+        setRecord(data);
+        setUnsupported(false);
+      }
     } catch (err) {
       const message = errorMessage(err);
+      const notExposed = err instanceof ConfigureApiError && err.status === 404;
       if (mountedRef.current) {
         setError(message);
         setRecord(null);
+        setUnsupported(notExposed);
       }
-      toast.error(`Failed to load ${resourceLabel}`, { description: message });
+      if (!notExposed) toast.error(`Failed to load ${resourceLabel}`, { description: message });
     } finally {
       if (mountedRef.current) setLoading(false);
     }
@@ -77,5 +84,5 @@ export function useSingleton<T>(service: SingletonService<T>, resourceLabel: str
     [service, resourceLabel]
   );
 
-  return { record, loading, saving, error, refresh, save };
+  return { record, loading, saving, error, unsupported, refresh, save };
 }

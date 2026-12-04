@@ -100,6 +100,11 @@ export function ProfileSubPage<T extends ProfileRecord>({
         rows={crud.items}
         columnDefs={columnDefs}
         loading={crud.loading}
+        unavailable={
+          crud.unsupported
+            ? `This Gateway does not expose ${title} — its firmware answers 404 for this resource, so there is nothing to list or create here.`
+            : null
+        }
         storageKey={storageKey}
         getRowId={(row) => row.id}
         onAdd={() => void openAdd()}
