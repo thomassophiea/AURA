@@ -32,6 +32,9 @@ import {
 } from './sourceRepository.js';
 import { buildSeries, classifyFreshness, aggregatePercentage } from './seriesBuilder.js';
 import { sanitizeError, ERROR_CLASS_LABELS } from './errorSanitizer.js';
+import { analyzeClientBands } from './bandSteering.js';
+import { clientPseudonym } from '../cortex/historyEvidence.js';
+import { METRIC_FAMILIES } from './metricRegistry.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -310,6 +313,66 @@ export function createMonitoringRouter(options = {}) {
    * arbitrary IANA zone would duplicate that logic in a second place, where it
    * could disagree with the labels the user is reading.
    */
+  // ---- 6 GHz band steering ----------------------------------------------
+  /**
+   * Per-client band timeline for the MACs the Clients page already holds.
+   * Each MAC is hashed to the collector's pseudonym; the database is never
+   * asked about a MAC. One metric (`has_ipv4`, written on every sample) is
+   * enough to place the client on a band at each collection instant.
+   */
+  router.post('/monitoring/band-steering', jsonBody, async (req, res) => {
+    const macs = Array.isArray(req.body?.macs) ? req.body.macs.slice(0, 300) : [];
+    const hours = Math.min(Math.max(Number(req.body?.hours) || 24, 1), 24 * 7);
+    const end = nowFn();
+    const start = new Date(end.getTime() - hours * 3600 * 1000);
+    if (!macs.length) return res.status(400).json({ error: 'macs required' });
+
+    const probe = clientPseudonym(String(macs[0]), { config });
+    if (!probe.ok && !config.persistClientIdentifiers) {
+      return res.json({ collected: false, reason: probe.reason, clients: {}, meta: { hours } });
+    }
+
+    try {
+      const results = {};
+      const queue = macs.map(String);
+      const worker = async () => {
+        while (queue.length) {
+          const mac = queue.shift();
+          const id = clientPseudonym(mac, { config });
+          if (!id.ok) {
+            results[mac] = { error: id.reason };
+            continue;
+          }
+          const { points } = await queryHistoryFn({
+            sourceIds: req.monitoringScope.sourceIds,
+            start,
+            end,
+            clientExternalId: id.pseudonym,
+            metricFamily: METRIC_FAMILIES.CLIENT,
+            metricNames: ['has_ipv4'],
+            maxPoints: 5000,
+          });
+          results[mac] = analyzeClientBands(points);
+        }
+      };
+      await Promise.all(Array.from({ length: 8 }, worker));
+      const earliest = await getEarliestObservedAtFn(req.monitoringScope.sourceIds);
+      return res.json({
+        collected: true,
+        clients: results,
+        meta: {
+          hours,
+          start: start.toISOString(),
+          end: end.toISOString(),
+          earliestAvailable: earliest ? new Date(earliest).toISOString() : null,
+          resolution: 'collector cadence — a switch and switch-back between two runs is not visible',
+        },
+      });
+    } catch (error) {
+      return fail(res, error, 503);
+    }
+  });
+
   router.get('/monitoring/coverage', async (req, res) => {
     const now = nowFn();
     const timeZone = validateTimeZone(req.query.timeZone);

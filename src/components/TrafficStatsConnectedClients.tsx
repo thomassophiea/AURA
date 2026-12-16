@@ -15,12 +15,12 @@ import {
   Shield,
   Trash2,
   RotateCcw,
-  WifiOff,
   Shuffle,
   FileDown,
   Columns,
 } from 'lucide-react';
 import { MetricCard } from './ui/MetricCard';
+import { SixGhzSteering } from './SixGhzSteeringReport';
 import { ppskService } from '../services/ppskService';
 import { Alert, AlertDescription } from './ui/alert';
 import { Skeleton } from './ui/skeleton';
@@ -406,14 +406,6 @@ export function TrafficStatsConnectedClients({ onShowDetail }: ConnectedClientsP
     ).length;
   };
 
-  const getDisconnectedClientsCount = () => {
-    return effectiveStations.filter(
-      (station) =>
-        station.status?.toLowerCase() === 'disconnected' ||
-        station.status?.toLowerCase() === 'inactive'
-    ).length;
-  };
-
   const getRandomizedMacCount = () => {
     return effectiveStations.filter((station) => isRandomizedMac(station.macAddress)).length;
   };
@@ -658,14 +650,7 @@ export function TrafficStatsConnectedClients({ onShowDetail }: ConnectedClientsP
           icon={Shuffle}
           tone="info"
         />
-        <MetricCard
-          title="Disconnected"
-          value={getDisconnectedClientsCount()}
-          subtitle="Recently offline"
-          icon={WifiOff}
-          tone="offline"
-          toneValue={getDisconnectedClientsCount() > 0}
-        />
+        <SixGhzSteering stations={effectiveStations} />
         <MetricCard
           title="Total Traffic"
           value={formatBytes(getTotalTraffic())}
