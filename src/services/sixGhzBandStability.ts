@@ -32,6 +32,7 @@ export interface BandHistory {
   leftSix: number;
   joinedSix: number;
   timeOnBandMs: Record<string, number>;
+  segments?: { band: string; start: string; end: string; samples: number }[];
   transitions: { at: string; from: string; to: string }[];
   error?: string;
 }
