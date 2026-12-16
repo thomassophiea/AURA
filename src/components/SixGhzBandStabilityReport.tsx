@@ -10,16 +10,16 @@ import {
   loadBandHistory,
   loadSixGhzNetworks,
   type SixGhzNetwork,
-  type SteeringRow,
-  type SteeringVerdict,
+  type StabilityRow,
+  type StabilityVerdict,
   type BandHistory,
-} from '../services/sixGhzSteering';
+} from '../services/sixGhzBandStability';
 
-interface SixGhzSteeringProps {
+interface SixGhzBandStabilityProps {
   stations: Station[];
 }
 
-const VERDICT_LABEL: Record<SteeringVerdict, string> = {
+const VERDICT_LABEL: Record<StabilityVerdict, string> = {
   bouncing: 'Bouncing',
   returned: 'Left & returned',
   dropped_from_6ghz: 'Dropped off 6 GHz',
@@ -29,7 +29,7 @@ const VERDICT_LABEL: Record<SteeringVerdict, string> = {
   no_history: 'No history yet',
 };
 
-const VERDICT_VARIANT: Record<SteeringVerdict, 'destructive' | 'secondary' | 'default' | 'outline'> = {
+const VERDICT_VARIANT: Record<StabilityVerdict, 'destructive' | 'secondary' | 'default' | 'outline'> = {
   bouncing: 'destructive',
   returned: 'secondary',
   dropped_from_6ghz: 'secondary',
@@ -54,7 +54,7 @@ function pct(h: BandHistory | null, band: string): string {
   return `${Math.round(((h.timeOnBandMs[band] ?? 0) / total) * 100)}%`;
 }
 
-function exportCsv(rows: SteeringRow[], hours: number) {
+function exportCsv(rows: StabilityRow[], hours: number) {
   const head = ['Hostname', 'MAC', 'Network', 'AP', 'Band now', 'Protocol', 'Capability', 'Verdict',
     'Band changes', 'Left 6 GHz', 'Joined 6 GHz', '% on 6 GHz', 'Samples'];
   const lines = rows.map((r) => [r.hostName, r.mac, r.network, r.apName, r.liveBand, r.protocol,
@@ -69,13 +69,13 @@ function exportCsv(rows: SteeringRow[], hours: number) {
   const blob = new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `6ghz-band-steering-${hours}h-${new Date().toISOString().slice(0, 16)}.csv`;
+  a.download = `6ghz-band-stability-${hours}h-${new Date().toISOString().slice(0, 16)}.csv`;
   a.click();
   URL.revokeObjectURL(a.href);
 }
 
 /** KPI tile + click-through report. Replaces the Disconnected tile on Clients. */
-export function SixGhzSteering({ stations }: SixGhzSteeringProps) {
+export function SixGhzBandStability({ stations }: SixGhzBandStabilityProps) {
   const [open, setOpen] = useState(false);
   const [hours, setHours] = useState(24);
   const [nets, setNets] = useState<SixGhzNetwork[] | null>(null);
@@ -129,9 +129,9 @@ export function SixGhzSteering({ stations }: SixGhzSteeringProps) {
         onClick={() => setOpen(true)}
       />
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-w-6xl max-h-[90vh] overflow-y-auto">
+        <DialogContent className="sm:max-w-6xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>6 GHz Band-Steering Report</DialogTitle>
+            <DialogTitle>6 GHz Band Stability Report</DialogTitle>
             <DialogDescription>
               Clients on 6 GHz-enabled networks: who can use 6 GHz, and whether they hold it or
               bounce between 6 GHz and 2.4/5 GHz.

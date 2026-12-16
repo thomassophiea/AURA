@@ -1,16 +1,16 @@
 /**
- * 6 GHz band-steering report: which clients on 6 GHz-enabled networks can use
+ * 6 GHz band stability report: which clients on 6 GHz-enabled networks can use
  * 6 GHz, and whether they hold it or bounce between 6 GHz and 2.4/5 GHz.
  *
  * Scope is decided by configuration, not guesswork: a network is 6 GHz-enabled
  * when at least one AP profile binds it to radio 3 (the 6 GHz radio). Band
- * history comes from AURA's stored client samples (`/api/monitoring/band-steering`).
+ * history comes from AURA's stored client samples (`/api/monitoring/band-stability`).
  */
 import { apiService } from './api';
 import type { Station } from './api';
 import { buildMonitoringHeaders } from './monitoringHistory';
 
-export type SteeringVerdict =
+export type StabilityVerdict =
   | 'bouncing'
   | 'returned'
   | 'dropped_from_6ghz'
@@ -22,7 +22,7 @@ export type SteeringVerdict =
 export type Capability = 'confirmed' | 'wifi6_7' | 'not_capable';
 
 export interface BandHistory {
-  verdict: SteeringVerdict;
+  verdict: StabilityVerdict;
   currentBand: string | null;
   seenOnSix: boolean;
   sampleCount: number;
@@ -36,7 +36,7 @@ export interface BandHistory {
   error?: string;
 }
 
-export interface SteeringRow {
+export interface StabilityRow {
   mac: string;
   hostName: string;
   network: string;
@@ -45,7 +45,7 @@ export interface SteeringRow {
   protocol: string;
   capability: Capability;
   history: BandHistory | null;
-  verdict: SteeringVerdict;
+  verdict: StabilityVerdict;
 }
 
 export interface SixGhzNetwork {
@@ -101,7 +101,7 @@ export async function loadBandHistory(
   hours: number
 ): Promise<{ collected: boolean; reason?: string; clients: Record<string, BandHistory> }> {
   if (!macs.length) return { collected: true, clients: {} };
-  const res = await fetch('/api/monitoring/band-steering', {
+  const res = await fetch('/api/monitoring/band-stability', {
     method: 'POST',
     headers: { ...buildMonitoringHeaders(), 'Content-Type': 'application/json' },
     body: JSON.stringify({ macs, hours }),
@@ -114,15 +114,15 @@ export function buildRows(
   stations: Station[],
   nets: SixGhzNetwork[],
   history: Record<string, BandHistory>
-): SteeringRow[] {
+): StabilityRow[] {
   const nameById = new Map(nets.map((n) => [n.id, n.name]));
-  const rows: SteeringRow[] = [];
+  const rows: StabilityRow[] = [];
   for (const s of stations) {
     const netId = stationNetworkId(s, nets);
     if (!netId) continue;
     const h = history[s.macAddress] ?? null;
     const band = liveBand(s);
-    let verdict: SteeringVerdict = h?.verdict ?? 'no_history';
+    let verdict: StabilityVerdict = h?.verdict ?? 'no_history';
     // Live state is newer than the last stored sample: a client on 6 GHz right
     // now has been on 6 GHz even if the collector has not caught it yet.
     if (band === '6GHz' && (verdict === 'never_on_6ghz' || verdict === 'no_history')) {
@@ -140,7 +140,7 @@ export function buildRows(
       verdict,
     });
   }
-  const order: SteeringVerdict[] = [
+  const order: StabilityVerdict[] = [
     'bouncing',
     'returned',
     'dropped_from_6ghz',

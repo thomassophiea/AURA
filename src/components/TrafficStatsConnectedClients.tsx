@@ -20,7 +20,7 @@ import {
   Columns,
 } from 'lucide-react';
 import { MetricCard } from './ui/MetricCard';
-import { SixGhzSteering } from './SixGhzSteeringReport';
+import { SixGhzBandStability } from './SixGhzBandStabilityReport';
 import { ppskService } from '../services/ppskService';
 import { Alert, AlertDescription } from './ui/alert';
 import { Skeleton } from './ui/skeleton';
@@ -650,7 +650,7 @@ export function TrafficStatsConnectedClients({ onShowDetail }: ConnectedClientsP
           icon={Shuffle}
           tone="info"
         />
-        <SixGhzSteering stations={effectiveStations} />
+        <SixGhzBandStability stations={effectiveStations} />
         <MetricCard
           title="Total Traffic"
           value={formatBytes(getTotalTraffic())}

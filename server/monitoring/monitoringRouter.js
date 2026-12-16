@@ -32,7 +32,7 @@ import {
 } from './sourceRepository.js';
 import { buildSeries, classifyFreshness, aggregatePercentage } from './seriesBuilder.js';
 import { sanitizeError, ERROR_CLASS_LABELS } from './errorSanitizer.js';
-import { analyzeClientBands } from './bandSteering.js';
+import { analyzeClientBands } from './bandStability.js';
 import { clientPseudonym } from '../cortex/historyEvidence.js';
 import { METRIC_FAMILIES } from './metricRegistry.js';
 
@@ -313,14 +313,14 @@ export function createMonitoringRouter(options = {}) {
    * arbitrary IANA zone would duplicate that logic in a second place, where it
    * could disagree with the labels the user is reading.
    */
-  // ---- 6 GHz band steering ----------------------------------------------
+  // ---- 6 GHz band stability ----------------------------------------------
   /**
    * Per-client band timeline for the MACs the Clients page already holds.
    * Each MAC is hashed to the collector's pseudonym; the database is never
    * asked about a MAC. One metric (`has_ipv4`, written on every sample) is
    * enough to place the client on a band at each collection instant.
    */
-  router.post('/monitoring/band-steering', jsonBody, async (req, res) => {
+  router.post('/monitoring/band-stability', jsonBody, async (req, res) => {
     const macs = Array.isArray(req.body?.macs) ? req.body.macs.slice(0, 150) : [];
     // One point budget for the whole request, split across the clients asked for.
     const perClientPoints = Math.max(50, Math.floor(config.maxQueryPoints / Math.max(macs.length, 1)));

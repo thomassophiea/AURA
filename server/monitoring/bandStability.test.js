@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { analyzeClientBands } from './bandSteering.js';
+import { analyzeClientBands } from './bandStability.js';
 
 const at = (min, band) => ({
   observedAt: new Date(Date.UTC(2026, 11, 16, 15, 0) + min * 60000).toISOString(),

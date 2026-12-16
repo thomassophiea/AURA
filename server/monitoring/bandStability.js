@@ -1,5 +1,5 @@
 /**
- * 6 GHz band-steering analysis: is a client holding 6 GHz, or bouncing
+ * 6 GHz band stability analysis: is a client holding 6 GHz, or bouncing
  * between 6 GHz and the lower bands?
  *
  * Input is the client collector's stored samples. Each one carries the band
