@@ -70,7 +70,7 @@ function exportCsv(rows: StabilityRow[], hours: number) {
   const blob = new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `6ghz-band-stability-${hours}h-${new Date().toISOString().slice(0, 16)}.csv`;
+  a.download = `6ghz-retention-${hours}h-${new Date().toISOString().slice(0, 16)}.csv`;
   a.click();
   URL.revokeObjectURL(a.href);
 }
@@ -128,7 +128,7 @@ export function SixGhzBandStability({ stations }: SixGhzBandStabilityProps) {
   return (
     <>
       <MetricCard
-        title="6 GHz Clients"
+        title="6 GHz Retention"
         value={nets === null && loading ? '…' : capable.length}
         subtitle={
           nets && nets.length === 0
@@ -152,7 +152,7 @@ export function SixGhzBandStability({ stations }: SixGhzBandStabilityProps) {
                   </Button>
                   <Radio className="h-6 w-6 text-primary" />
                   <div>
-                    <h1 className="text-2xl font-bold">6 GHz Band Stability Report</h1>
+                    <h1 className="text-2xl font-bold">6 GHz Retention Report</h1>
                     <p className="text-sm text-muted-foreground">
                       Clients on 6 GHz-enabled networks: who can use 6 GHz, and whether they hold it
                       or bounce between 6 GHz and 2.4/5 GHz
