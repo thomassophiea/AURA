@@ -321,7 +321,9 @@ export function createMonitoringRouter(options = {}) {
    * enough to place the client on a band at each collection instant.
    */
   router.post('/monitoring/band-steering', jsonBody, async (req, res) => {
-    const macs = Array.isArray(req.body?.macs) ? req.body.macs.slice(0, 300) : [];
+    const macs = Array.isArray(req.body?.macs) ? req.body.macs.slice(0, 150) : [];
+    // One point budget for the whole request, split across the clients asked for.
+    const perClientPoints = Math.max(50, Math.floor(config.maxQueryPoints / Math.max(macs.length, 1)));
     const hours = Math.min(Math.max(Number(req.body?.hours) || 24, 1), 24 * 7);
     const end = nowFn();
     const start = new Date(end.getTime() - hours * 3600 * 1000);
@@ -350,7 +352,7 @@ export function createMonitoringRouter(options = {}) {
             clientExternalId: id.pseudonym,
             metricFamily: METRIC_FAMILIES.CLIENT,
             metricNames: ['has_ipv4'],
-            maxPoints: 5000,
+            maxPoints: perClientPoints,
           });
           results[mac] = analyzeClientBands(points);
         }

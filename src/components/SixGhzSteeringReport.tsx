@@ -60,7 +60,12 @@ function exportCsv(rows: SteeringRow[], hours: number) {
   const lines = rows.map((r) => [r.hostName, r.mac, r.network, r.apName, r.liveBand, r.protocol,
     CAP_LABEL[r.capability], VERDICT_LABEL[r.verdict], r.history?.bandChanges ?? '',
     r.history?.leftSix ?? '', r.history?.joinedSix ?? '', pct(r.history, '6GHz'),
-    r.history?.sampleCount ?? ''].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','));
+    r.history?.sampleCount ?? ''].map((v) => {
+      // Hostnames are client-controlled: neutralise spreadsheet formulas.
+      const t = String(v);
+      const safe = /^[=+\-@\t\r]/.test(t) ? `'${t}` : t;
+      return `"${safe.replace(/"/g, '""')}"`;
+    }).join(','));
   const blob = new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
